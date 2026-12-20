@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>NIF Model Viewer</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      background: #12151c;
+      color: #e8eef7;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+      touch-action: none;
+    }
+    #hud {
+      position: fixed;
+      top: 12px;
+      left: 140px;
+      right: 12px;
+      z-index: 10;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      background: rgba(18, 21, 28, 0.88);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      padding: 8px 12px;
+      border-radius: 12px;
+    }
+    button.btn {
+      cursor: pointer;
+      border: none;
+      background: #334155;
+      color: #fff;
+      padding: 6px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    #status {
+      font-size: 12px;
+      color: #b7c4d6;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://jsdelivr.net",
+        "three/addons/": "https://jsdelivr.net"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="hud">
+    <button id="resetBtn" class="btn" type="button">รีเซ็ตมุมกล้อง</button>
+    <span id="status">กดปุ่มซ้ายบนเพื่อเลือกไฟล์ .nif</span>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const statusEl = document.getElementById('status');
+    const resetBtn = document.getElementById('resetBtn');
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x12151c);
+
+    const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.01, 5000);
+    camera.position.set(4, 3, 6);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x334155, 1.4));
+    const dirLight = new THREE.DirectionalLight(0xffffff, 2);
+    dirLight.position.set(10, 20, 15);
+    scene.add(dirLight);
+    scene.add(new THREE.GridHelper(20, 20, 0x334155, 0x1e293b));
+
+    let currentModel = null;
+
+    function fitCameraToObject(obj) {
+      if (!obj) return;
+      const box = new THREE.Box3().setFromObject(obj);
+      if (box.isEmpty()) return;
+      const size = box.getSize(new THREE.Vector3());
+      const center = box.getCenter(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z) || 1;
+      const dist = maxDim / (2 * Math.tan((camera.fov * Math.PI) / 360)) * 1.6;
+      camera.position.set(center.x + dist * 0.7, center.y + dist * 0.5, center.z + dist);
+      controls.target.copy(center);
+      controls.update();
+    }
+
+    async function loadNifLoaderModule() {
+      try {
+        const mod = await import('three/addons/loaders/NIFLoader.js');
+        return mod.NIFLoader;
+      } catch {
+        return null;
+      }
+    }
+
+    const NIFLoaderClassPromise = loadNifLoaderModule();
+
+    window.loadNifFromBase64 = async function(base64Data) {
+      statusEl.textContent = 'กำลังแปลงโมเดล...';
+      try {
+        const NIFLoader = await NIFLoaderClassPromise;
+        if (!NIFLoader) {
+          throw new Error('Three.js เวอร์ชันนี้ไม่มี NIFLoader ใน addons');
+        }
+        const binaryString = atob(base64Data);
+        const bytes = new Uint8Array(binaryString.length);
+        for (let i = 0; i < binaryString.length; i++) {
+          bytes[i] = binaryString.charCodeAt(i);
+        }
+        const loader = new NIFLoader();
+        const object = loader.parse(bytes.buffer);
+        if (currentModel) scene.remove(currentModel);
+        currentModel = object;
+        scene.add(currentModel);
+        fitCameraToObject(currentModel);
+        statusEl.textContent = 'โหลดโมเดลสำเร็จ';
+        if (window.AndroidBridge) window.AndroidBridge.onLoadSuccess();
+      } catch (err) {
+        const msg = err?.message || String(err);
+        statusEl.textContent = msg;
+        if (window.AndroidBridge) window.AndroidBridge.onLoadError(msg);
+      }
+    };
+
+    resetBtn.addEventListener('click', () => fitCameraToObject(currentModel));
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    (function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    })();
+  </script>
+</body>
+</html>
