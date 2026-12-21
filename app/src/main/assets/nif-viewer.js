@@ -5,6 +5,8 @@
     const MAX_BLOCKS = 50000;
     const MAX_VERTICES = 65535;
     const MAX_TRIANGLES = 250000;
+    const MAX_TEXTURE_PIXELS = 8 * 1024 * 1024;
+    const MAX_TEXTURE_DIMENSION = 4096;
     const SKYRIM_LE_VERSION = 0x14020007;
 
     class NifReader {
@@ -192,8 +194,10 @@
 
         const positions = [];
         const normals = [];
+        const uvs = [];
         const indices = [];
         let triangleCount = 0;
+        let hasUvs = false;
 
         for (const shape of shapes) {
             if (blockTypes[blockTypeIndices[shape.dataIndex]] !== "NiTriShapeData") {
@@ -221,6 +225,12 @@
                     shape
                 );
                 positions.push(point[0], point[1], point[2]);
+                if (mesh.uvs) {
+                    uvs.push(mesh.uvs[(i / 3) * 2], mesh.uvs[(i / 3) * 2 + 1]);
+                    hasUvs = true;
+                } else {
+                    uvs.push(0, 0);
+                }
                 if (mesh.normals) {
                     const normal = transformDirection(
                         mesh.normals[i],
@@ -249,6 +259,7 @@
         return {
             positions: new Float32Array(positions),
             normals: new Float32Array(normals),
+            uvs: hasUvs ? new Float32Array(uvs) : null,
             indices: new Uint16Array(indices),
             vertices: positions.length / 3,
             triangles: triangleCount
@@ -339,7 +350,17 @@
         }
 
         const uvSetCount = dataFlags & 1;
-        reader.skip(uvSetCount * vertexCount * 2 * 4);
+        let uvs = null;
+        for (let set = 0; set < uvSetCount; set++) {
+            if (set === 0) {
+                uvs = new Float32Array(vertexCount * 2);
+                for (let i = 0; i < uvs.length; i++) {
+                    uvs[i] = reader.f32();
+                }
+            } else {
+                reader.skip(vertexCount * 2 * 4);
+            }
+        }
         reader.u16();
         reader.i32();
 
@@ -371,7 +392,176 @@
             reader.skip(groupSize * 2);
         }
 
-        return { positions, normals, indices };
+        return { positions, normals, uvs, indices };
+    }
+
+    function parseDds(buffer) {
+        if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 128 || buffer.byteLength > MAX_FILE_BYTES) {
+            throw new Error("Choose a valid DDS file smaller than 64 MB.");
+        }
+
+        const view = new DataView(buffer);
+        if (view.getUint32(0, true) !== 0x20534444 || view.getUint32(4, true) !== 124) {
+            throw new Error("This file does not have a valid DDS header.");
+        }
+
+        const height = view.getUint32(12, true);
+        const width = view.getUint32(16, true);
+        if (
+            width === 0 ||
+            height === 0 ||
+            width > MAX_TEXTURE_DIMENSION ||
+            height > MAX_TEXTURE_DIMENSION ||
+            width * height > MAX_TEXTURE_PIXELS
+        ) {
+            throw new Error("DDS texture is too large for the mobile preview (maximum 4096 px and 8 megapixels).");
+        }
+
+        if (view.getUint32(76, true) !== 32 || (view.getUint32(80, true) & 0x4) === 0) {
+            throw new Error("Only block-compressed DDS textures (DXT1, DXT3, or DXT5) are supported.");
+        }
+
+        const fourCC = String.fromCharCode(
+            view.getUint8(84),
+            view.getUint8(85),
+            view.getUint8(86),
+            view.getUint8(87)
+        );
+        const blockBytes = fourCC === "DXT1" ? 8 : 16;
+        if (fourCC !== "DXT1" && fourCC !== "DXT3" && fourCC !== "DXT5") {
+            throw new Error(`Unsupported DDS format ${fourCC}. Use DXT1, DXT3, or DXT5.`);
+        }
+
+        const blocksWide = Math.ceil(width / 4);
+        const blocksHigh = Math.ceil(height / 4);
+        const requiredBytes = blocksWide * blocksHigh * blockBytes;
+        if (128 + requiredBytes > buffer.byteLength) {
+            throw new Error("DDS texture data is truncated.");
+        }
+
+        const pixels = new Uint8Array(width * height * 4);
+        let offset = 128;
+        for (let blockY = 0; blockY < blocksHigh; blockY++) {
+            for (let blockX = 0; blockX < blocksWide; blockX++) {
+                decodeDdsBlock(view, offset, fourCC, width, height, blockX, blockY, pixels);
+                offset += blockBytes;
+            }
+        }
+
+        return { width, height, format: fourCC, pixels };
+    }
+
+    function decodeDdsBlock(view, offset, format, width, height, blockX, blockY, pixels) {
+        const colorOffset = offset + (format === "DXT1" ? 0 : 8);
+        const color0 = view.getUint16(colorOffset, true);
+        const color1 = view.getUint16(colorOffset + 2, true);
+        const red0 = Math.round(((color0 >>> 11) & 0x1f) * 255 / 31);
+        const green0 = Math.round(((color0 >>> 5) & 0x3f) * 255 / 63);
+        const blue0 = Math.round((color0 & 0x1f) * 255 / 31);
+        const red1 = Math.round(((color1 >>> 11) & 0x1f) * 255 / 31);
+        const green1 = Math.round(((color1 >>> 5) & 0x3f) * 255 / 63);
+        const blue1 = Math.round((color1 & 0x1f) * 255 / 31);
+        const fourColorMode = format !== "DXT1" || color0 > color1;
+        const blendFirstWeight = fourColorMode ? 2 : 1;
+        const blendSecondWeight = fourColorMode ? 1 : 1;
+        const blendDivisor = fourColorMode ? 3 : 2;
+        const red2 = Math.round((red0 * blendFirstWeight + red1 * blendSecondWeight) / blendDivisor);
+        const green2 = Math.round((green0 * blendFirstWeight + green1 * blendSecondWeight) / blendDivisor);
+        const blue2 = Math.round((blue0 * blendFirstWeight + blue1 * blendSecondWeight) / blendDivisor);
+        const red3 = fourColorMode ? Math.round((red0 + 2 * red1) / 3) : 0;
+        const green3 = fourColorMode ? Math.round((green0 + 2 * green1) / 3) : 0;
+        const blue3 = fourColorMode ? Math.round((blue0 + 2 * blue1) / 3) : 0;
+
+        const colorIndices = view.getUint32(colorOffset + 4, true);
+        const alpha0 = format === "DXT5" ? view.getUint8(offset) : 0;
+        const alpha1 = format === "DXT5" ? view.getUint8(offset + 1) : 0;
+        const alphaSelectorsLow = format === "DXT5" ? view.getUint32(offset + 2, true) : 0;
+        const alphaSelectorsHigh = format === "DXT5" ? view.getUint16(offset + 6, true) : 0;
+        let alpha2 = 0;
+        let alpha3 = 0;
+        let alpha4 = 0;
+        let alpha5 = 0;
+        let alpha6 = 0;
+        let alpha7 = 0;
+        if (format === "DXT5" && alpha0 > alpha1) {
+            alpha2 = Math.floor((6 * alpha0 + alpha1) / 7);
+            alpha3 = Math.floor((5 * alpha0 + 2 * alpha1) / 7);
+            alpha4 = Math.floor((4 * alpha0 + 3 * alpha1) / 7);
+            alpha5 = Math.floor((3 * alpha0 + 4 * alpha1) / 7);
+            alpha6 = Math.floor((2 * alpha0 + 5 * alpha1) / 7);
+            alpha7 = Math.floor((alpha0 + 6 * alpha1) / 7);
+        } else if (format === "DXT5") {
+            alpha2 = Math.floor((4 * alpha0 + alpha1) / 5);
+            alpha3 = Math.floor((3 * alpha0 + 2 * alpha1) / 5);
+            alpha4 = Math.floor((2 * alpha0 + 3 * alpha1) / 5);
+            alpha5 = Math.floor((alpha0 + 4 * alpha1) / 5);
+            alpha6 = 0;
+            alpha7 = 255;
+        }
+
+        for (let pixel = 0; pixel < 16; pixel++) {
+            const x = blockX * 4 + (pixel & 3);
+            const y = blockY * 4 + (pixel >> 2);
+            if (x >= width || y >= height) continue;
+
+            const colorIndex = (colorIndices >>> (pixel * 2)) & 3;
+            let red;
+            let green;
+            let blue;
+            if (colorIndex === 0) {
+                red = red0;
+                green = green0;
+                blue = blue0;
+            } else if (colorIndex === 1) {
+                red = red1;
+                green = green1;
+                blue = blue1;
+            } else if (colorIndex === 2) {
+                red = red2;
+                green = green2;
+                blue = blue2;
+            } else {
+                red = red3;
+                green = green3;
+                blue = blue3;
+            }
+            let alpha = 255;
+            if (format === "DXT1" && !fourColorMode && colorIndex === 3) {
+                alpha = 0;
+            } else if (format === "DXT3") {
+                const alphaWord = view.getUint32(offset + (pixel < 8 ? 0 : 4), true);
+                const shift = (pixel & 7) * 4;
+                alpha = ((alphaWord >>> shift) & 0xf) * 17;
+            } else if (format === "DXT5") {
+                const alphaIndex = readDxt5AlphaIndex(alphaSelectorsLow, alphaSelectorsHigh, pixel);
+                if (alphaIndex === 0) alpha = alpha0;
+                else if (alphaIndex === 1) alpha = alpha1;
+                else if (alphaIndex === 2) alpha = alpha2;
+                else if (alphaIndex === 3) alpha = alpha3;
+                else if (alphaIndex === 4) alpha = alpha4;
+                else if (alphaIndex === 5) alpha = alpha5;
+                else if (alphaIndex === 6) alpha = alpha6;
+                else alpha = alpha7;
+            }
+
+            const flippedY = height - 1 - y;
+            const destination = (flippedY * width + x) * 4;
+            pixels[destination] = red;
+            pixels[destination + 1] = green;
+            pixels[destination + 2] = blue;
+            pixels[destination + 3] = alpha;
+        }
+    }
+
+    function readDxt5AlphaIndex(low, high, pixel) {
+        const bitOffset = pixel * 3;
+        if (bitOffset < 30) {
+            return (low >>> bitOffset) & 7;
+        }
+        if (bitOffset < 32) {
+            return ((low >>> bitOffset) | (high << (32 - bitOffset))) & 7;
+        }
+        return (high >>> (bitOffset - 32)) & 7;
     }
 
     function transformPoint(x, y, z, shape) {
@@ -473,21 +663,32 @@
             const vertexShader = this.compileShader(gl.VERTEX_SHADER, `
                 attribute vec3 aPosition;
                 attribute vec3 aNormal;
+                attribute vec2 aUv;
                 uniform mat4 uMvp;
                 uniform mat4 uModel;
                 varying lowp float vLight;
+                varying mediump vec2 vUv;
                 void main() {
                     vec3 normal = normalize((uModel * vec4(aNormal, 0.0)).xyz);
                     vec3 light = normalize(vec3(0.35, 0.8, 0.55));
                     vLight = 0.32 + 0.68 * max(dot(normal, light), 0.0);
+                    vUv = aUv;
                     gl_Position = uMvp * vec4(aPosition, 1.0);
                 }
             `);
             const fragmentShader = this.compileShader(gl.FRAGMENT_SHADER, `
                 precision mediump float;
                 varying lowp float vLight;
+                varying mediump vec2 vUv;
+                uniform sampler2D uTexture;
+                uniform float uHasTexture;
                 void main() {
-                    gl_FragColor = vec4(vec3(0.56, 0.72, 0.9) * vLight, 1.0);
+                    vec4 baseColor = mix(
+                        vec4(0.56, 0.72, 0.9, 1.0),
+                        texture2D(uTexture, vUv),
+                        uHasTexture
+                    );
+                    gl_FragColor = vec4(baseColor.rgb * vLight, baseColor.a);
                 }
             `);
 
@@ -502,11 +703,14 @@
             gl.deleteShader(fragmentShader);
             this.attributes = {
                 position: gl.getAttribLocation(this.program, "aPosition"),
-                normal: gl.getAttribLocation(this.program, "aNormal")
+                normal: gl.getAttribLocation(this.program, "aNormal"),
+                uv: gl.getAttribLocation(this.program, "aUv")
             };
             this.uniforms = {
                 mvp: gl.getUniformLocation(this.program, "uMvp"),
-                model: gl.getUniformLocation(this.program, "uModel")
+                model: gl.getUniformLocation(this.program, "uModel"),
+                texture: gl.getUniformLocation(this.program, "uTexture"),
+                hasTexture: gl.getUniformLocation(this.program, "uHasTexture")
             };
         }
 
@@ -528,9 +732,11 @@
             if (this.positionBuffer) {
                 gl.deleteBuffer(this.positionBuffer);
                 gl.deleteBuffer(this.normalBuffer);
+                gl.deleteBuffer(this.uvBuffer);
                 gl.deleteBuffer(this.indexBuffer);
                 this.positionBuffer = null;
                 this.normalBuffer = null;
+                this.uvBuffer = null;
                 this.indexBuffer = null;
             }
             this.model = model;
@@ -544,12 +750,69 @@
             this.normalBuffer = gl.createBuffer();
             gl.bindBuffer(gl.ARRAY_BUFFER, this.normalBuffer);
             gl.bufferData(gl.ARRAY_BUFFER, model.normals, gl.STATIC_DRAW);
+            this.uvBuffer = gl.createBuffer();
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuffer);
+            gl.bufferData(
+                gl.ARRAY_BUFFER,
+                model.uvs || new Float32Array(model.vertices * 2),
+                gl.STATIC_DRAW
+            );
             this.indexBuffer = gl.createBuffer();
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
             gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, model.indices, gl.STATIC_DRAW);
             this.rotationX = -0.3;
             this.rotationY = 0.6;
             this.zoom = 1;
+            this.draw();
+        }
+
+        setTexture(texture) {
+            const gl = this.gl;
+            if (this.texture) {
+                gl.deleteTexture(this.texture);
+                this.texture = null;
+            }
+            this.textureInfo = null;
+            if (!texture) {
+                this.draw();
+                return;
+            }
+
+            const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+            if (texture.width > maxSize || texture.height > maxSize) {
+                throw new Error(`This GPU supports textures up to ${maxSize} px.`);
+            }
+
+            const handle = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, handle);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+            gl.texImage2D(
+                gl.TEXTURE_2D,
+                0,
+                gl.RGBA,
+                texture.width,
+                texture.height,
+                0,
+                gl.RGBA,
+                gl.UNSIGNED_BYTE,
+                texture.pixels
+            );
+            if (isPowerOfTwo(texture.width) && isPowerOfTwo(texture.height)) {
+                gl.generateMipmap(gl.TEXTURE_2D);
+                gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+            }
+
+            const error = gl.getError();
+            if (error !== gl.NO_ERROR) {
+                gl.deleteTexture(handle);
+                throw new Error(`GPU could not upload this DDS texture (WebGL error ${error}).`);
+            }
+            this.texture = handle;
+            this.textureInfo = texture;
             this.draw();
         }
 
@@ -627,7 +890,14 @@
             gl.bindBuffer(gl.ARRAY_BUFFER, this.normalBuffer);
             gl.enableVertexAttribArray(this.attributes.normal);
             gl.vertexAttribPointer(this.attributes.normal, 3, gl.FLOAT, false, 0, 0);
+            gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuffer);
+            gl.enableVertexAttribArray(this.attributes.uv);
+            gl.vertexAttribPointer(this.attributes.uv, 2, gl.FLOAT, false, 0, 0);
             gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
+            gl.activeTexture(gl.TEXTURE0);
+            gl.bindTexture(gl.TEXTURE_2D, this.texture || null);
+            gl.uniform1i(this.uniforms.texture, 0);
+            gl.uniform1f(this.uniforms.hasTexture, this.texture ? 1 : 0);
 
             const modelMatrix = multiply(rotationX(this.rotationX), rotationY(this.rotationY));
             const viewMatrix = translation(0, 0, -3.2 / this.zoom);
@@ -711,7 +981,11 @@
         const status = document.getElementById("status");
         const info = document.getElementById("info");
         const fileInput = document.getElementById("fileInput");
+        const textureInput = document.getElementById("textureInput");
+        const textureButton = document.getElementById("textureButton");
         let viewer;
+        let modelLoaded = false;
+        let modelInfo = "No file loaded";
 
         try {
             viewer = new WebGLModelViewer(canvas);
@@ -721,9 +995,15 @@
         }
 
         document.getElementById("openButton").addEventListener("click", () => fileInput.click());
+        textureButton.addEventListener("click", () => textureInput.click());
         document.getElementById("resetButton").addEventListener("click", () => {
             viewer.setModel(null);
+            viewer.setTexture(null);
             fileInput.value = "";
+            textureInput.value = "";
+            modelLoaded = false;
+            modelInfo = "No file loaded";
+            textureButton.disabled = true;
             message.hidden = false;
             status.textContent = "Select a Skyrim LE NIF file to begin";
             info.textContent = "No file loaded";
@@ -732,37 +1012,69 @@
         fileInput.addEventListener("change", async event => {
             const file = event.target.files && event.target.files[0];
             if (!file) return;
+            fileInput.value = "";
             status.textContent = "Reading and preparing the mesh...";
             info.textContent = `${file.name} · ${(file.size / 1024).toFixed(1)} KB`;
             try {
-                const model = parseNif(await readFile(file));
+                const model = parseNif(await readFile(file, "NIF"));
+                viewer.setTexture(null);
                 viewer.setModel(model);
+                modelLoaded = true;
+                textureButton.disabled = !model.uvs;
                 message.hidden = true;
-                status.textContent = `${model.triangles.toLocaleString()} triangles · drag to rotate, pinch to zoom`;
-                info.textContent = [
+                status.textContent = model.uvs
+                    ? `${model.triangles.toLocaleString()} triangles · choose DDS to add texture`
+                    : `${model.triangles.toLocaleString()} triangles · this mesh has no UV map`;
+                modelInfo = [
                     `Filename: ${file.name}`,
                     `Size: ${(file.size / 1024).toFixed(2)} KB`,
                     "Format: Skyrim LE NiTriShape",
                     `Vertices: ${model.vertices.toLocaleString()}`,
-                    `Triangles: ${model.triangles.toLocaleString()}`
+                    `Triangles: ${model.triangles.toLocaleString()}`,
+                    `UV map: ${model.uvs ? "available" : "not present"}`
                 ].join("\n");
+                info.textContent = modelInfo;
+            } catch (error) {
+                status.textContent = error.message;
+            }
+        });
+
+        textureInput.addEventListener("change", async event => {
+            const file = event.target.files && event.target.files[0];
+            if (!file || !modelLoaded) return;
+            textureInput.value = "";
+            status.textContent = "Reading and decoding DDS texture...";
+            try {
+                await yieldToUi();
+                const texture = parseDds(await readFile(file, "DDS texture"));
+                viewer.setTexture(texture);
+                status.textContent = `${file.name} · ${texture.width} × ${texture.height} · ${texture.format}`;
+                info.textContent = `${modelInfo}\nTexture: ${file.name} (${texture.format}, ${texture.width} × ${texture.height})`;
             } catch (error) {
                 status.textContent = error.message;
             }
         });
     }
 
-    function readFile(file) {
+    function readFile(file, description) {
         return new Promise((resolve, reject) => {
             const reader = new FileReader();
             reader.onload = () => resolve(reader.result);
-            reader.onerror = () => reject(new Error("Unable to read the selected NIF file."));
+            reader.onerror = () => reject(new Error(`Unable to read the selected ${description} file.`));
             reader.readAsArrayBuffer(file);
         });
     }
 
+    function yieldToUi() {
+        return new Promise(resolve => requestAnimationFrame(resolve));
+    }
+
+    function isPowerOfTwo(value) {
+        return (value & (value - 1)) === 0;
+    }
+
     if (typeof module !== "undefined" && module.exports) {
-        module.exports = { parseNif };
+        module.exports = { parseNif, parseDds };
     } else {
         startApp();
     }
