@@ -156,8 +156,9 @@
         if (stringCount > MAX_BLOCKS * 4) {
             throw new Error("NIF string table is too large.");
         }
+        const stringTable = [];
         for (let i = 0; i < stringCount; i++) {
-            reader.nifString();
+            stringTable.push(reader.nifString());
         }
 
         const groupCount = reader.u32();
@@ -185,7 +186,8 @@
                 buffer,
                 blockOffsets[i],
                 blockOffsets[i] + blockSizes[i],
-                userVersion2
+                userVersion2,
+                stringTable
             );
             if (shape.dataIndex >= 0 && shape.dataIndex < blockCount) {
                 shapes.push(shape);
@@ -194,15 +196,46 @@
 
         const positions = [];
         const normals = [];
-        const uvs = [];
-        const indices = [];
+        const meshes = [];
+        const materials = [];
+        const materialIndices = new Map();
         let triangleCount = 0;
-        let hasUvs = false;
 
         for (const shape of shapes) {
             if (blockTypes[blockTypeIndices[shape.dataIndex]] !== "NiTriShapeData") {
                 continue;
             }
+            const shaderType = blockTypes[blockTypeIndices[shape.shaderIndex]];
+            if (shape.shaderIndex < 0 || shaderType !== "BSLightingShaderProperty") {
+                continue;
+            }
+            let materialIndex = materialIndices.get(shape.shaderIndex);
+            if (materialIndex === undefined) {
+                const shader = readLightingShaderProperty(
+                    buffer,
+                    blockOffsets[shape.shaderIndex],
+                    blockOffsets[shape.shaderIndex] + blockSizes[shape.shaderIndex]
+                );
+                const texturePaths = shader.textureSetIndex >= 0 &&
+                    shader.textureSetIndex < blockCount &&
+                    blockTypes[blockTypeIndices[shader.textureSetIndex]] === "BSShaderTextureSet"
+                    ? readTextureSet(
+                        buffer,
+                        blockOffsets[shader.textureSetIndex],
+                        blockOffsets[shader.textureSetIndex] + blockSizes[shader.textureSetIndex]
+                    )
+                    : [];
+                materialIndex = materials.length;
+                materialIndices.set(shape.shaderIndex, materialIndex);
+                materials.push({
+                    name: texturePaths[0] ? texturePaths[0].split(/[\\/]/).pop() : `Material ${materialIndex + 1}`,
+                    texturePath: texturePaths[0] || "",
+                    uvOffset: shader.uvOffset,
+                    uvScale: shader.uvScale,
+                    texture: null
+                });
+            }
+
             const mesh = readTriShapeData(
                 buffer,
                 blockOffsets[shape.dataIndex],
@@ -216,7 +249,12 @@
                 throw new Error("This model has too many triangles for the mobile preview.");
             }
 
-            const firstVertex = positions.length / 3;
+            if (!mesh.normals) {
+                mesh.normals = new Float32Array(mesh.positions.length);
+                calculateNormals(mesh.positions, mesh.indices, mesh.normals);
+            }
+
+            const startVertex = positions.length / 3;
             for (let i = 0; i < mesh.positions.length; i += 3) {
                 const point = transformPoint(
                     mesh.positions[i],
@@ -225,42 +263,47 @@
                     shape
                 );
                 positions.push(point[0], point[1], point[2]);
-                if (mesh.uvs) {
-                    uvs.push(mesh.uvs[(i / 3) * 2], mesh.uvs[(i / 3) * 2 + 1]);
-                    hasUvs = true;
-                } else {
-                    uvs.push(0, 0);
-                }
-                if (mesh.normals) {
-                    const normal = transformDirection(
-                        mesh.normals[i],
-                        mesh.normals[i + 1],
-                        mesh.normals[i + 2],
-                        shape.rotation
-                    );
-                    normals.push(normal[0], normal[1], normal[2]);
-                }
+                const normal = transformDirection(
+                    mesh.normals[i],
+                    mesh.normals[i + 1],
+                    mesh.normals[i + 2],
+                    shape.rotation
+                );
+                normals.push(normal[0], normal[1], normal[2]);
             }
-            for (const index of mesh.indices) {
-                indices.push(firstVertex + index);
+            const transformedUvs = mesh.uvs
+                ? applyUvTransform(mesh.uvs, materials[materialIndex].uvOffset, materials[materialIndex].uvScale)
+                : new Float32Array(mesh.positions.length / 3 * 2);
+            meshes.push({
+                startVertex,
+                vertexCount: mesh.positions.length / 3,
+                normals: new Float32Array(normals.slice(startVertex * 3)),
+                uvs: transformedUvs,
+                indices: mesh.indices,
+                materialIndex
+            });
+            for (let i = 0; i < transformedUvs.length; i += 2) {
+                if (!Number.isFinite(transformedUvs[i]) || !Number.isFinite(transformedUvs[i + 1])) {
+                    throw new Error("NIF mesh contains invalid texture coordinates.");
+                }
             }
             triangleCount += mesh.indices.length / 3;
         }
 
-        if (positions.length === 0 || indices.length === 0) {
+        if (positions.length === 0 || meshes.length === 0) {
             throw new Error("No supported NiTriShape mesh was found in this NIF.");
-        }
-        if (normals.length !== positions.length) {
-            normals.length = 0;
-            calculateNormals(positions, indices, normals);
         }
 
         normalizeMesh(positions);
+        for (const mesh of meshes) {
+            const first = mesh.startVertex * 3;
+            mesh.positions = new Float32Array(positions.slice(first, first + mesh.vertexCount * 3));
+            delete mesh.startVertex;
+        }
+
         return {
-            positions: new Float32Array(positions),
-            normals: new Float32Array(normals),
-            uvs: hasUvs ? new Float32Array(uvs) : null,
-            indices: new Uint16Array(indices),
+            meshes,
+            materials,
             vertices: positions.length / 3,
             triangles: triangleCount
         };
@@ -270,9 +313,9 @@
         reader.skip(reader.u8());
     }
 
-    function readTriShape(buffer, start, end, userVersion2) {
+    function readTriShape(buffer, start, end, userVersion2, stringTable) {
         const reader = new NifReader(buffer, start, end);
-        reader.u32();
+        const nameIndex = reader.u32();
         const extraDataCount = reader.u32();
         if (extraDataCount > MAX_BLOCKS) {
             throw new Error("NIF shape has too many extra data blocks.");
@@ -301,8 +344,65 @@
         }
         reader.i32();
         const dataIndex = reader.i32();
+        reader.i32();
+        const materialCount = reader.u32();
+        if (materialCount > MAX_BLOCKS) {
+            throw new Error("NIF shape has too many materials.");
+        }
+        reader.skip(materialCount * 4);
+        reader.skip(materialCount * 4);
+        reader.i32();
+        reader.u8();
+        const shaderIndex = reader.i32();
 
-        return { dataIndex, translation, rotation, scale };
+        return {
+            name: stringTable[nameIndex] || `Shape`,
+            dataIndex,
+            shaderIndex,
+            translation,
+            rotation,
+            scale
+        };
+    }
+
+    function readLightingShaderProperty(buffer, start, end) {
+        const reader = new NifReader(buffer, start, end);
+        reader.u32();
+        reader.u32();
+        const extraDataCount = reader.u32();
+        if (extraDataCount > MAX_BLOCKS) {
+            throw new Error("NIF shader has too many extra data blocks.");
+        }
+        reader.skip(extraDataCount * 4);
+        reader.i32();
+        reader.u32();
+        reader.u32();
+        const uvOffset = [reader.f32(), reader.f32()];
+        const uvScale = [reader.f32(), reader.f32()];
+        const textureSetIndex = reader.i32();
+        return { uvOffset, uvScale, textureSetIndex };
+    }
+
+    function readTextureSet(buffer, start, end) {
+        const reader = new NifReader(buffer, start, end);
+        const textureCount = reader.u32();
+        if (textureCount > 64) {
+            throw new Error("NIF shader texture set is invalid.");
+        }
+        const paths = [];
+        for (let i = 0; i < textureCount; i++) {
+            paths.push(reader.nifString());
+        }
+        return paths;
+    }
+
+    function applyUvTransform(uvs, offset, scale) {
+        const transformed = new Float32Array(uvs.length);
+        for (let i = 0; i < uvs.length; i += 2) {
+            transformed[i] = uvs[i] * scale[0] + offset[0];
+            transformed[i + 1] = uvs[i + 1] * scale[1] + offset[1];
+        }
+        return transformed;
     }
 
     function readTriShapeData(buffer, start, end, userVersion2) {
@@ -729,55 +829,59 @@
 
         setModel(model) {
             const gl = this.gl;
-            if (this.positionBuffer) {
-                gl.deleteBuffer(this.positionBuffer);
-                gl.deleteBuffer(this.normalBuffer);
-                gl.deleteBuffer(this.uvBuffer);
-                gl.deleteBuffer(this.indexBuffer);
-                this.positionBuffer = null;
-                this.normalBuffer = null;
-                this.uvBuffer = null;
-                this.indexBuffer = null;
+            if (this.meshBuffers) {
+                for (const mesh of this.meshBuffers) {
+                    gl.deleteBuffer(mesh.positionBuffer);
+                    gl.deleteBuffer(mesh.normalBuffer);
+                    gl.deleteBuffer(mesh.uvBuffer);
+                    gl.deleteBuffer(mesh.indexBuffer);
+                }
+            }
+            if (this.model) {
+                for (const material of this.model.materials) {
+                    if (material.texture) gl.deleteTexture(material.texture);
+                    material.texture = null;
+                }
             }
             this.model = model;
+            this.meshBuffers = [];
             if (!model) {
                 this.draw();
                 return;
             }
-            this.positionBuffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
-            gl.bufferData(gl.ARRAY_BUFFER, model.positions, gl.STATIC_DRAW);
-            this.normalBuffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.normalBuffer);
-            gl.bufferData(gl.ARRAY_BUFFER, model.normals, gl.STATIC_DRAW);
-            this.uvBuffer = gl.createBuffer();
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuffer);
-            gl.bufferData(
-                gl.ARRAY_BUFFER,
-                model.uvs || new Float32Array(model.vertices * 2),
-                gl.STATIC_DRAW
-            );
-            this.indexBuffer = gl.createBuffer();
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
-            gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, model.indices, gl.STATIC_DRAW);
+            for (const mesh of model.meshes) {
+                const positionBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, mesh.positions, gl.STATIC_DRAW);
+                const normalBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, normalBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, mesh.normals, gl.STATIC_DRAW);
+                const uvBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+                gl.bufferData(gl.ARRAY_BUFFER, mesh.uvs, gl.STATIC_DRAW);
+                const indexBuffer = gl.createBuffer();
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuffer);
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, gl.STATIC_DRAW);
+                this.meshBuffers.push({
+                    positionBuffer,
+                    normalBuffer,
+                    uvBuffer,
+                    indexBuffer,
+                    indexCount: mesh.indices.length,
+                    material: model.materials[mesh.materialIndex]
+                });
+            }
             this.rotationX = -0.3;
             this.rotationY = 0.6;
             this.zoom = 1;
             this.draw();
         }
 
-        setTexture(texture) {
+        setMaterialTexture(materialIndex, texture) {
             const gl = this.gl;
-            if (this.texture) {
-                gl.deleteTexture(this.texture);
-                this.texture = null;
+            if (!this.model || !this.model.materials[materialIndex]) {
+                throw new Error("The selected NIF material is no longer available.");
             }
-            this.textureInfo = null;
-            if (!texture) {
-                this.draw();
-                return;
-            }
-
             const maxSize = gl.getParameter(gl.MAX_TEXTURE_SIZE);
             if (texture.width > maxSize || texture.height > maxSize) {
                 throw new Error(`This GPU supports textures up to ${maxSize} px.`);
@@ -811,8 +915,9 @@
                 gl.deleteTexture(handle);
                 throw new Error(`GPU could not upload this DDS texture (WebGL error ${error}).`);
             }
-            this.texture = handle;
-            this.textureInfo = texture;
+            const material = this.model.materials[materialIndex];
+            if (material.texture) gl.deleteTexture(material.texture);
+            material.texture = handle;
             this.draw();
         }
 
@@ -884,21 +989,6 @@
             gl.enable(gl.DEPTH_TEST);
             gl.useProgram(this.program);
 
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.positionBuffer);
-            gl.enableVertexAttribArray(this.attributes.position);
-            gl.vertexAttribPointer(this.attributes.position, 3, gl.FLOAT, false, 0, 0);
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.normalBuffer);
-            gl.enableVertexAttribArray(this.attributes.normal);
-            gl.vertexAttribPointer(this.attributes.normal, 3, gl.FLOAT, false, 0, 0);
-            gl.bindBuffer(gl.ARRAY_BUFFER, this.uvBuffer);
-            gl.enableVertexAttribArray(this.attributes.uv);
-            gl.vertexAttribPointer(this.attributes.uv, 2, gl.FLOAT, false, 0, 0);
-            gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indexBuffer);
-            gl.activeTexture(gl.TEXTURE0);
-            gl.bindTexture(gl.TEXTURE_2D, this.texture || null);
-            gl.uniform1i(this.uniforms.texture, 0);
-            gl.uniform1f(this.uniforms.hasTexture, this.texture ? 1 : 0);
-
             const modelMatrix = multiply(rotationX(this.rotationX), rotationY(this.rotationY));
             const viewMatrix = translation(0, 0, -3.2 / this.zoom);
             const projectionMatrix = perspective(
@@ -909,7 +999,24 @@
             );
             gl.uniformMatrix4fv(this.uniforms.model, false, modelMatrix);
             gl.uniformMatrix4fv(this.uniforms.mvp, false, multiply(projectionMatrix, multiply(viewMatrix, modelMatrix)));
-            gl.drawElements(gl.TRIANGLES, this.model.indices.length, gl.UNSIGNED_SHORT, 0);
+
+            for (const mesh of this.meshBuffers) {
+                gl.bindBuffer(gl.ARRAY_BUFFER, mesh.positionBuffer);
+                gl.enableVertexAttribArray(this.attributes.position);
+                gl.vertexAttribPointer(this.attributes.position, 3, gl.FLOAT, false, 0, 0);
+                gl.bindBuffer(gl.ARRAY_BUFFER, mesh.normalBuffer);
+                gl.enableVertexAttribArray(this.attributes.normal);
+                gl.vertexAttribPointer(this.attributes.normal, 3, gl.FLOAT, false, 0, 0);
+                gl.bindBuffer(gl.ARRAY_BUFFER, mesh.uvBuffer);
+                gl.enableVertexAttribArray(this.attributes.uv);
+                gl.vertexAttribPointer(this.attributes.uv, 2, gl.FLOAT, false, 0, 0);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, mesh.indexBuffer);
+                gl.activeTexture(gl.TEXTURE0);
+                gl.bindTexture(gl.TEXTURE_2D, mesh.material.texture || null);
+                gl.uniform1i(this.uniforms.texture, 0);
+                gl.uniform1f(this.uniforms.hasTexture, mesh.material.texture ? 1 : 0);
+                gl.drawElements(gl.TRIANGLES, mesh.indexCount, gl.UNSIGNED_SHORT, 0);
+            }
         }
     }
 
@@ -981,10 +1088,8 @@
         const status = document.getElementById("status");
         const info = document.getElementById("info");
         const fileInput = document.getElementById("fileInput");
-        const textureInput = document.getElementById("textureInput");
-        const textureButton = document.getElementById("textureButton");
+        const materialControls = document.getElementById("materialControls");
         let viewer;
-        let modelLoaded = false;
         let modelInfo = "No file loaded";
 
         try {
@@ -995,15 +1100,11 @@
         }
 
         document.getElementById("openButton").addEventListener("click", () => fileInput.click());
-        textureButton.addEventListener("click", () => textureInput.click());
         document.getElementById("resetButton").addEventListener("click", () => {
             viewer.setModel(null);
-            viewer.setTexture(null);
             fileInput.value = "";
-            textureInput.value = "";
-            modelLoaded = false;
             modelInfo = "No file loaded";
-            textureButton.disabled = true;
+            materialControls.textContent = "Open a NIF to load its materials.";
             message.hidden = false;
             status.textContent = "Select a Skyrim LE NIF file to begin";
             info.textContent = "No file loaded";
@@ -1017,42 +1118,69 @@
             info.textContent = `${file.name} · ${(file.size / 1024).toFixed(1)} KB`;
             try {
                 const model = parseNif(await readFile(file, "NIF"));
-                viewer.setTexture(null);
                 viewer.setModel(model);
-                modelLoaded = true;
-                textureButton.disabled = !model.uvs;
                 message.hidden = true;
-                status.textContent = model.uvs
-                    ? `${model.triangles.toLocaleString()} triangles · choose DDS to add texture`
-                    : `${model.triangles.toLocaleString()} triangles · this mesh has no UV map`;
+                status.textContent = `${model.triangles.toLocaleString()} triangles · ${model.materials.length} materials`;
                 modelInfo = [
                     `Filename: ${file.name}`,
                     `Size: ${(file.size / 1024).toFixed(2)} KB`,
                     "Format: Skyrim LE NiTriShape",
                     `Vertices: ${model.vertices.toLocaleString()}`,
                     `Triangles: ${model.triangles.toLocaleString()}`,
-                    `UV map: ${model.uvs ? "available" : "not present"}`
+                    `Materials: ${model.materials.length}`
                 ].join("\n");
                 info.textContent = modelInfo;
+                renderMaterialControls(model.materials, viewer, materialControls, status, info, modelInfo);
             } catch (error) {
                 status.textContent = error.message;
             }
         });
+    }
 
-        textureInput.addEventListener("change", async event => {
-            const file = event.target.files && event.target.files[0];
-            if (!file || !modelLoaded) return;
-            textureInput.value = "";
-            status.textContent = "Reading and decoding DDS texture...";
-            try {
-                await yieldToUi();
-                const texture = parseDds(await readFile(file, "DDS texture"));
-                viewer.setTexture(texture);
-                status.textContent = `${file.name} · ${texture.width} × ${texture.height} · ${texture.format}`;
-                info.textContent = `${modelInfo}\nTexture: ${file.name} (${texture.format}, ${texture.width} × ${texture.height})`;
-            } catch (error) {
-                status.textContent = error.message;
-            }
+    function renderMaterialControls(materials, viewer, container, status, info, modelInfo) {
+        container.replaceChildren();
+        if (materials.length === 0) {
+            container.textContent = "This NIF has no supported shader materials.";
+            return;
+        }
+
+        materials.forEach((material, index) => {
+            const row = document.createElement("div");
+            row.className = "material-control";
+            const label = document.createElement("span");
+            label.textContent = material.texturePath || material.name;
+            const input = document.createElement("input");
+            input.type = "file";
+            input.accept = ".dds";
+            input.hidden = true;
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = "Load DDS";
+            button.addEventListener("click", () => input.click());
+            input.addEventListener("change", async event => {
+                const file = event.target.files && event.target.files[0];
+                input.value = "";
+                if (!file) return;
+                status.textContent = `Loading texture for ${material.name}...`;
+                try {
+                    await yieldToUi();
+                    const texture = parseDds(await readFile(file, "DDS texture"));
+                    viewer.setMaterialTexture(index, texture);
+                    material.loadedTextureName = file.name;
+                    status.textContent = `${material.name} ← ${file.name} · ${texture.format} ${texture.width} × ${texture.height}`;
+                    info.textContent = [
+                        modelInfo,
+                        ...materials
+                            .filter(item => item.loadedTextureName)
+                            .map(item => `Texture: ${item.name} ← ${item.loadedTextureName}`)
+                    ].join("\n");
+                    button.textContent = "Replace DDS";
+                } catch (error) {
+                    status.textContent = error.message;
+                }
+            });
+            row.append(label, button, input);
+            container.append(row);
         });
     }
 
@@ -1066,7 +1194,7 @@
     }
 
     function yieldToUi() {
-        return new Promise(resolve => requestAnimationFrame(resolve));
+        return new Promise(resolve => setTimeout(resolve, 0));
     }
 
     function isPowerOfTwo(value) {

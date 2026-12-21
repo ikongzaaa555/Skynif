@@ -58,6 +58,20 @@ button:disabled {
     opacity: 0.5;
 }
 
+.material-control {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 0;
+    border-top: 1px solid #38465a;
+}
+
+.material-control span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
 #viewer {
     height: 48vh;
     min-height: 260px;
@@ -139,7 +153,6 @@ button:disabled {
 
 <div class="toolbar">
     <button id="openButton" type="button">Open NIF</button>
-    <button id="textureButton" type="button" disabled>Open DDS Texture</button>
     <button id="resetButton" type="button">Reset</button>
 </div>
 
@@ -149,13 +162,6 @@ button:disabled {
     accept=".nif"
     hidden
 >
-<input
-    id="textureInput"
-    type="file"
-    accept=".dds"
-    hidden
->
-
 <div id="viewer">
     <canvas id="renderCanvas" aria-label="3D NIF model viewer"></canvas>
     <div id="viewerMessage">
@@ -175,9 +181,10 @@ button:disabled {
     <div class="info">
         Mesh preview: Skyrim LE NiTriShape<br>
         Rendering: WebGL 1.0 (low-power mode)<br>
-        Textures: manually selected DDS (DXT1/DXT3/DXT5)<br>
+        Textures: select a DDS separately for each NIF material (DXT1/DXT3/DXT5)<br>
         Animation and SSE BSTriShape: not supported yet
     </div>
+    <div id="materialControls" class="info">Open a NIF to load its materials.</div>
 </div>
 
 <script src="nif-viewer.js"></script>
