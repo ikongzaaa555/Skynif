@@ -94,13 +94,31 @@
             throw new Error("This NIF uses an unsupported byte order.");
         }
 
-        reader.u32();
+        const userVersion = reader.u32();
         const blockCount = reader.u32();
         if (blockCount === 0 || blockCount > MAX_BLOCKS) {
             throw new Error("NIF block count is invalid or too large.");
         }
 
-        const userVersion2 = version >= 0x0a010000 ? reader.u32() : 0;
+        let userVersion2 = 0;
+        if (version === SKYRIM_LE_VERSION && userVersion >= 3) {
+            userVersion2 = reader.u32();
+            if (userVersion2 !== 83) {
+                throw new Error("Only Skyrim LE NIF files are supported.");
+            }
+            skipExportString(reader);
+            if (userVersion2 > 130) {
+                reader.u32();
+            }
+            if (userVersion2 < 131) {
+                skipExportString(reader);
+            }
+            skipExportString(reader);
+            if (userVersion2 >= 103) {
+                skipExportString(reader);
+            }
+        }
+
         const blockTypeCount = reader.u16();
         if (blockTypeCount === 0 || blockTypeCount > blockCount) {
             throw new Error("NIF block type table is invalid.");
@@ -164,7 +182,8 @@
             const shape = readTriShape(
                 buffer,
                 blockOffsets[i],
-                blockOffsets[i] + blockSizes[i]
+                blockOffsets[i] + blockSizes[i],
+                userVersion2
             );
             if (shape.dataIndex >= 0 && shape.dataIndex < blockCount) {
                 shapes.push(shape);
@@ -236,16 +255,25 @@
         };
     }
 
-    function readTriShape(buffer, start, end) {
+    function skipExportString(reader) {
+        reader.skip(reader.u8());
+    }
+
+    function readTriShape(buffer, start, end, userVersion2) {
         const reader = new NifReader(buffer, start, end);
         reader.u32();
         const extraDataCount = reader.u32();
         if (extraDataCount > MAX_BLOCKS) {
             throw new Error("NIF shape has too many extra data blocks.");
         }
+
         reader.skip(extraDataCount * 4);
         reader.i32();
-        reader.u16();
+        if (userVersion2 > 26) {
+            reader.u32();
+        } else {
+            reader.u16();
+        }
 
         const translation = [reader.f32(), reader.f32(), reader.f32()];
         const rotation = [];
@@ -253,11 +281,13 @@
             rotation.push(reader.f32());
         }
         const scale = reader.f32();
-        const propertyCount = reader.u32();
-        if (propertyCount > MAX_BLOCKS) {
-            throw new Error("NIF shape has too many properties.");
+        if (userVersion2 <= 34) {
+            const propertyCount = reader.u32();
+            if (propertyCount > MAX_BLOCKS) {
+                throw new Error("NIF shape has too many properties.");
+            }
+            reader.skip(propertyCount * 4);
         }
-        reader.skip(propertyCount * 4);
         reader.i32();
         const dataIndex = reader.i32();
 
@@ -266,6 +296,7 @@
 
     function readTriShapeData(buffer, start, end, userVersion2) {
         const reader = new NifReader(buffer, start, end);
+        reader.i32();
         const vertexCount = reader.u16();
         if (vertexCount === 0 || vertexCount > MAX_VERTICES) {
             throw new Error("NIF mesh vertex count is invalid.");
