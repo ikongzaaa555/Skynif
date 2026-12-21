@@ -644,7 +644,7 @@
                 else alpha = alpha7;
             }
 
-            const flippedY = height - 1 - y;
+            const flippedY = y;
             const destination = (flippedY * width + x) * 4;
             pixels[destination] = red;
             pixels[destination + 1] = green;

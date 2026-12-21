@@ -7,6 +7,7 @@ or DXT5 format. The viewer reads each shape's material and UV transform, then
 lets you select a separate `.dds` for every material after opening the NIF.
 Textures are decoded on the CPU and uploaded to WebGL as RGBA; animation and SSE
 `BSTriShape` files are not supported.
+DDS rows are oriented to match the NIF texture-coordinate convention.
 
 The viewer uses WebGL 1.0, disables antialiasing, caps render resolution, and
 requests a low-power GPU context for mobile devices such as Mali.
