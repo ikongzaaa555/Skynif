@@ -10,3 +10,5 @@ Textures are decoded on the CPU and uploaded to WebGL as RGBA; animation and SSE
 
 The viewer uses WebGL 1.0, disables antialiasing, caps render resolution, and
 requests a low-power GPU context for mobile devices such as Mali.
+NIF coordinates are converted from Z-up to the viewer's Y-up convention, with
+the camera initially facing the model's front.

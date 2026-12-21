@@ -666,11 +666,13 @@
 
     function transformPoint(x, y, z, shape) {
         const matrix = shape.rotation;
-        return [
-            shape.translation[0] + shape.scale * (matrix[0] * x + matrix[1] * y + matrix[2] * z),
-            shape.translation[1] + shape.scale * (matrix[3] * x + matrix[4] * y + matrix[5] * z),
-            shape.translation[2] + shape.scale * (matrix[6] * x + matrix[7] * y + matrix[8] * z)
-        ];
+        const transformedX = shape.translation[0] +
+            shape.scale * (matrix[0] * x + matrix[1] * y + matrix[2] * z);
+        const transformedY = shape.translation[1] +
+            shape.scale * (matrix[3] * x + matrix[4] * y + matrix[5] * z);
+        const transformedZ = shape.translation[2] +
+            shape.scale * (matrix[6] * x + matrix[7] * y + matrix[8] * z);
+        return [transformedX, transformedZ, -transformedY];
     }
 
     function transformDirection(x, y, z, matrix) {
@@ -678,7 +680,7 @@
         const ny = matrix[3] * x + matrix[4] * y + matrix[5] * z;
         const nz = matrix[6] * x + matrix[7] * y + matrix[8] * z;
         const length = Math.hypot(nx, ny, nz) || 1;
-        return [nx / length, ny / length, nz / length];
+        return [nx / length, nz / length, -ny / length];
     }
 
     function calculateNormals(positions, indices, normals) {
@@ -736,7 +738,7 @@
             this.canvas = canvas;
             this.model = null;
             this.rotationX = -0.3;
-            this.rotationY = 0.6;
+            this.rotationY = Math.PI;
             this.zoom = 1;
             this.gl = canvas.getContext("webgl", {
                 alpha: false,
@@ -872,7 +874,7 @@
                 });
             }
             this.rotationX = -0.3;
-            this.rotationY = 0.6;
+            this.rotationY = Math.PI;
             this.zoom = 1;
             this.draw();
         }
