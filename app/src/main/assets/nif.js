@@ -25,22 +25,22 @@ function parseNIF(buf){
   for(let i=0;i<3;i++){const n=u8();p+=n;}
   const types=arr(u16(),()=>str(u32()));
   const tIdx=arr(nb,u16),sizes=arr(nb,u32);
-  const ns=u32();u32();arr(ns,()=>str(u32()));arr(u32(),u32);
+  const ns=u32();u32();const names=arr(ns,()=>str(u32()));arr(u32(),u32);
   const off=[];for(const s of sizes){off.push(p);p+=s;}
   const type=i=>types[tIdx[i]&0x7fff];
   const seek=i=>p=off[i];
   const xform=()=>{const R=arr(9,f),t=arr(3,f);return{R,t,s:f()};};
   const av=()=>{ // NiAVObject
-    i32();const ne=u32();p+=ne*4;i32();const flags=u32();
+    const name=names[i32()];const ne=u32();p+=ne*4;i32();const flags=u32();
     const t=arr(3,f),R=arr(9,f),s=f();i32();
-    return{flags,m:{R,t,s}};
+    return{name,flags,m:{R,t,s}};
   };
 
-  const nodes={},parent={},shapes=[];
+  const nodes={},parent={},label={},shapes=[];
   for(let i=0;i<nb;i++){
     const ty=type(i);seek(i);
     if(ty.endsWith("Node")){
-      nodes[i]=av().m;
+      const o=av();nodes[i]=o.m;label[i]=o.name;
       arr(u32(),i32).forEach(c=>parent[c]=i);
     }else if(/^(BSLOD|BSSegmented)?(Ni|BS)?Tri(Shape|Strips)$/.test(ty)){
       const o=av(),data=i32(),skin=i32();
@@ -87,17 +87,24 @@ function parseNIF(buf){
     }else{
       u32();if(u8())for(let k=0;k<nt*3;k++)tri.push(u16());
     }
+    const raw=v,skinBones=[];
     let m=mul(sh.i in parent?world(parent[sh.i]):I,sh.o.m);
     if(sh.skin>=0){ // bind pose: bone world * (mesh-to-bone)
       seek(sh.skin);const sd=i32();i32();i32();
       const bones=arr(u32(),i32);
-      seek(sd);xform();const n=u32();u8();
-      if(n&&bones.length)m=mul(world(bones[0]),xform());
+      seek(sd);xform();const n=u32(),weighted=u8();
+      for(let j=0;j<n;j++){
+        const x=xform();p+=16;const c=u16(),idx=[],w=[];
+        if(weighted)for(let k=0;k<c;k++){idx.push(u16());w.push(f());}
+        skinBones.push({name:label[bones[j]],x,world:world(bones[j]),idx,w});
+      }
+      if(n)m=mul(skinBones[0].world,skinBones[0].x);
     }
     const mt=material(sh.shader);
-    if(v.length&&tri.length)out.push({v:v.map(x=>apply(m,x)),tri,path:mt.path,uv:uvs&&uvs.map(t=>[t[0]*mt.s[0]+mt.o[0],t[1]*mt.s[1]+mt.o[1]])});
+    if(v.length&&tri.length)out.push({v:v.map(x=>apply(m,x)),tri,raw,bones:skinBones,path:mt.path,uv:uvs&&uvs.map(t=>[t[0]*mt.s[0]+mt.o[0],t[1]*mt.s[1]+mt.o[1]])});
   }
-  if(!out.length)throw Error("ไม่พบ mesh ในไฟล์นี้");
+  out.nodes=Object.keys(nodes).map(i=>({name:label[i]||"",m:nodes[i],parent:label[parent[i]]}));
+  if(!out.length&&!out.nodes.length)throw Error("ไม่พบ mesh ในไฟล์นี้");
   return out;
 }
 

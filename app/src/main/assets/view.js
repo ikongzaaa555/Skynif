@@ -4,24 +4,27 @@ const cv=document.getElementById("gl"),gl=cv.getContext("webgl");
 const prog=gl.createProgram();
 [[gl.VERTEX_SHADER,`attribute vec3 p,n;attribute vec2 t;varying vec2 T;uniform mat3 r;uniform vec3 c;uniform vec2 k,o;varying vec3 N;
 void main(){T=t;vec3 q=r*(p-c);N=r*n;gl_Position=vec4(q.x*k.x+o.x,q.y*k.y+o.y,-q.z*0.001,1.0);}`],
- [gl.FRAGMENT_SHADER,`precision mediump float;uniform vec3 col;uniform sampler2D tx;uniform float use;varying vec3 N;varying vec2 T;
-void main(){float l=0.3+0.7*abs(dot(normalize(N),normalize(vec3(0.3,0.4,1.0))));vec3 b=use>0.5?texture2D(tx,T).rgb:col;gl_FragColor=vec4(b*l,1.0);}`]
+ [gl.FRAGMENT_SHADER,`precision mediump float;uniform vec3 col;uniform sampler2D tx;uniform float use,amb,power,warm;uniform vec3 L;varying vec3 N;varying vec2 T;
+void main(){vec3 m=normalize(N);if(m.z<0.0)m=-m;vec3 l=vec3(amb)+power*max(dot(m,L),0.0)*vec3(1.0+warm,1.0,1.0-warm);vec3 b=use>0.5?texture2D(tx,T).rgb:col;gl_FragColor=vec4(b*l,1.0);}`]
 ].forEach(([t,src])=>{const s=gl.createShader(t);gl.shaderSource(s,src);gl.compileShader(s);gl.attachShader(prog,s);});
 gl.linkProgram(prog);gl.useProgram(prog);gl.enable(gl.DEPTH_TEST);
 const U=x=>gl.getUniformLocation(prog,x);
 
-function upload(mesh){ // unindexed, smooth normals
-  const nr=mesh.v.map(()=>[0,0,0]),t=mesh.tri;
+function fill(o){ // unindexed, smooth normals
+  const mesh=o,nr=mesh.v.map(()=>[0,0,0]),t=mesh.tri;
   for(let i=0;i<t.length;i+=3){
     const[a,b,c]=[0,1,2].map(j=>mesh.v[t[i+j]]);
     const e=b.map((x,j)=>x-a[j]),g=c.map((x,j)=>x-a[j]);
     const n=[e[1]*g[2]-e[2]*g[1],e[2]*g[0]-e[0]*g[2],e[0]*g[1]-e[1]*g[0]];
     for(let j=0;j<3;j++)for(let k=0;k<3;k++)nr[t[i+j]][k]+=n[k];
   }
-  const data=new Float32Array(t.flatMap(i=>[...mesh.v[i],...nr[i],...(mesh.uv?mesh.uv[i]:[0,0])]));
-  const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  const data=new Float32Array(t.flatMap(i=>[...mesh.v[i],...nr[i],...(mesh.uvs?mesh.uvs[i]:[0,0])]));
+  gl.bindBuffer(gl.ARRAY_BUFFER,o.vb);
   gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
-  return{vb,count:t.length,v:mesh.v,tri:t,uv:!!mesh.uv,file:(mesh.path||"").split(/[\\\/]/).pop()};
+}
+function upload(mesh){
+  const o={vb:gl.createBuffer(),count:mesh.tri.length,v:mesh.v,base:mesh.v,raw:mesh.raw,bones:mesh.bones,tri:mesh.tri,uvs:mesh.uv,uv:!!mesh.uv,path:mesh.path||"",file:(mesh.path||"").split(/[\\\/]/).pop()};
+  fill(o);return o;
 }
 
 async function addFiles(input){
@@ -29,16 +32,18 @@ async function addFiles(input){
   for(const file of [...input.files]){
     try{
       const meshes=parseNIF(await file.arrayBuffer()).map(upload);
+      if(!meshes.length)throw Error("ไม่พบ mesh (ถ้าเป็น skeleton ให้กดปุ่ม ใส่ Skeleton)");
       parts.push({name:file.name,meshes,on:true,...saved(file.name),col:COLORS[nextColor++%COLORS.length]});
     }catch(e){errors.push(file.name+": "+e.message);}
   }
-  input.value="";applyCache();align();fit();refresh();
+  input.value="";applyCache();align();pose();fit();refresh();
+  await autoTex();
   if(errors.length)document.getElementById("info").textContent=errors.join(" | ");
 }
 
 let sel=null,mode=0,pan=[0,0],view={c:[0,0,0],size:1};
 const texCache={};
-function applyCache(){for(const pt of parts)for(const m of pt.meshes){const t=texCache[m.file.toLowerCase()];if(t)m.tex=t;}}
+function applyCache(){for(const pt of parts)for(const m of pt.meshes){const t=texCache[m.file.toLowerCase()];if(t){m.tex=t;m.fromAuto=false;}}}
 const el=x=>document.getElementById(x);
 function saved(name){
   try{const d=JSON.parse(localStorage.getItem("pos2:"+name));if(d)return d;}catch(e){}
@@ -50,7 +55,7 @@ const posOf=pt=>pt.off.map((x,k)=>x+pt.auto[k]);
 const zSize=pt=>{let a=1e9,b=-1e9;for(const m of pt.meshes)for(const v of m.v){a=Math.min(a,v[2]);b=Math.max(b,v[2]);}return b-a;};
 // the body (tallest part) snaps to the head, hands and feet
 function align(){
-  for(const pt of parts){pt.auto=[0,0,0];pt.seam=pt.seam||seamPoints(pt.meshes);}
+  for(const pt of parts){pt.auto=[0,0,0];pt.seam=pt.seam||seamPoints(pt.meshes.map(m=>({v:m.base,tri:m.tri})));}
   const body=parts.reduce((a,b)=>!a||zSize(b)>zSize(a)?b:a,null);
   if(body&&zSize(body)>60)body.auto=seamOffset(body.seam,parts.filter(p=>p!==body).flatMap(p=>p.seam));
 }
@@ -89,7 +94,7 @@ texInput.onchange=async()=>{
       texCache[key]=tex;
       const known=parts.some(pt=>pt.meshes.some(m=>m.file.toLowerCase()===key));
       // manual choice: a single file with a different name goes to that material
-      if(!known&&files.length===1&&texTarget)for(const m of texTarget)m.tex=tex;
+      if(!known&&files.length===1&&texTarget)for(const m of texTarget){m.tex=tex;m.fromAuto=false;}
     }catch(e){errors.push(file.name+": "+e.message);}
   }
   applyCache();texInput.value="";refresh();
@@ -129,6 +134,7 @@ function decodeDDS(buf){ // DXT1 / DXT3 / DXT5, top mip
 }
 
 function refresh(){
+  listBones();
   moveBtn.textContent=["โหมด: หมุน","โหมด: ย้ายชิ้น","โหมด: ย้ายทั้งตัว"][mode];
   if(!parts.includes(sel))sel=parts[0]||null;
   const list=el("list");list.textContent="";
@@ -137,11 +143,13 @@ function refresh(){
     row.className="part";name.textContent=(pt===sel?"▶ ":"")+pt.name;
     name.style.color=`rgb(${pt.col.map(x=>x*255)})`;
     name.onclick=()=>{sel=pt;refresh();};
-    row.append(name,
+    const tick=document.createElement("input");tick.type="checkbox";tick.checked=!!pt.pick;
+    tick.onchange=()=>pt.pick=tick.checked;
+    row.append(tick,name,
       button(pt.lock?"🔒":"🔓",()=>{pt.lock=!pt.lock;save(pt);}),
       button("คืน",()=>{if(!pt.lock){pt.off=[0,0,0];save(pt);}}),
       button(pt.on?"ซ่อน":"แสดง",()=>pt.on=!pt.on),
-      button("✕",()=>{parts.splice(i,1);align();}));
+      button("✕",()=>{parts.splice(i,1);align();pose();}));
     list.append(row);
     for(const file of new Set(pt.meshes.map(m=>m.file))){
       const sub=document.createElement("div"),label=document.createElement("span");
@@ -157,6 +165,10 @@ function refresh(){
 }
 
 function draw(){
+  const h=light.h*Math.PI/180,v=light.v*Math.PI/180;
+  gl.uniform3f(U("L"),Math.sin(h)*Math.cos(v),Math.sin(v),Math.cos(h)*Math.cos(v));
+  for(const k of ["amb","power","warm"])gl.uniform1f(U(k),light[k]/100);
+  dot.style.left=50+pan[0]*50+"%";dot.style.top=50-pan[1]*50+"%";
   cv.width=cv.clientWidth*devicePixelRatio;cv.height=cv.clientHeight*devicePixelRatio;
   gl.viewport(0,0,cv.width,cv.height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   const{c,size}=view;
@@ -179,8 +191,8 @@ function draw(){
 }
 
 const touch=new Map();
-cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);touch.set(e.pointerId,e);};
-cv.onpointerup=cv.onpointercancel=e=>{touch.delete(e.pointerId);if(mode===1&&sel)save(sel);};
+cv.onpointerdown=e=>{drag=[0,0,0];for(const pt of parts)pt.start=pt.off;cv.setPointerCapture(e.pointerId);touch.set(e.pointerId,e);};
+cv.onpointerup=cv.onpointercancel=e=>{touch.delete(e.pointerId);if(mode===1)picked().forEach(save);};
 cv.onpointermove=e=>{
   const old=touch.get(e.pointerId);if(!old)return;
   const other=[...touch.values()].find(t=>t.pointerId!==e.pointerId);
@@ -192,13 +204,14 @@ cv.onpointermove=e=>{
     pan[0]+=(e.clientX-old.clientX)*2/cv.clientWidth;
     pan[1]-=(e.clientY-old.clientY)*2/cv.clientHeight;
   }else if(mode===1){
-    if(sel&&!sel.lock){
+    if(picked().length){
       const asp=cv.clientWidth/cv.clientHeight,sc=1.8*zoom/view.size;
       const X=(e.clientX-old.clientX)*2/cv.clientWidth/(sc/Math.max(asp,1));
       const Y=-(e.clientY-old.clientY)*2/cv.clientHeight/(sc*Math.min(asp,1));
       const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),g=Math.sin(pitch);
       const right=[-a,b,0],up=[g*b,g*a,c];
-      sel.off=sel.off.map((v,k)=>v+right[k]*X+up[k]*Y);
+      drag=drag.map((v,k)=>v+right[k]*X+up[k]*Y);
+      for(const pt of picked())pt.off=pt.start.map((v,k)=>v+(snap?Math.round(drag[k]/snap)*snap:drag[k]));
     }
   }else{
     yaw+=(e.clientX-old.clientX)*.01;
@@ -206,3 +219,137 @@ cv.onpointermove=e=>{
   }
   touch.set(e.pointerId,e);draw();
 };
+
+// selection, snap, pivot
+let drag=[0,0,0],snap=0,skel=null,turns={};
+function picked(){const t=parts.filter(p=>p.pick);return (t.length?t:sel?[sel]:[]).filter(p=>!p.lock);}
+const bar=document.querySelector(".toolbar");
+const snapBtn=button("Snap: ปิด",()=>{snap={0:0.5,0.5:1,1:5,5:0}[snap];snapBtn.textContent="Snap: "+(snap||"ปิด");});
+bar.append(snapBtn,button("แกนกลาง = ชิ้นที่ติ๊ก",()=>{
+  const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
+  for(const pt of picked())for(const m of pt.meshes)for(const v of m.v)
+    for(let k=0;k<3;k++){const x=v[k]+posOf(pt)[k];lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}
+  if(lo[0]<=hi[0]){view.c=lo.map((x,k)=>(x+hi[k])/2);pan=[0,0];}
+}));
+const dot=document.createElement("div");
+dot.style.cssText="position:absolute;width:12px;height:12px;margin:-6px;border:2px solid #fd5;border-radius:50%;pointer-events:none";
+cv.parentElement.style.position="relative";cv.parentElement.append(dot);
+
+// skeleton and posing
+const inv=m=>{const R=[0,3,6,1,4,7,2,5,8].map(i=>m.R[i]);return{R,t:rot(R,m.t).map(x=>-x/m.s),s:1/m.s};};
+function euler([x,y,z]){
+  const turn=(i,a)=>{const R=[1,0,0,0,1,0,0,0,1],j=(i+1)%3,k=(i+2)%3,c=Math.cos(a),s=Math.sin(a);
+    R[j*4]=R[k*4]=c;R[j*3+k]=-s;R[k*3+j]=s;return{R,t:[0,0,0],s:1};};
+  return mul(turn(2,z),mul(turn(1,y),turn(0,x))).R;
+}
+// The model's own bind pose stays as the rest pose; the skeleton only supplies
+// the parent/child chain, so loading it never moves or deforms anything.
+function joints(){
+  const J={};
+  for(const pt of parts)for(const m of pt.meshes){
+    if(!m.bones.length)continue;
+    const toModel=mul(m.bones[0].world,m.bones[0].x);
+    for(const b of m.bones)if(!J[b.name])J[b.name]=apply(toModel,inv(b.x).t).map((x,k)=>x+pt.auto[k]);
+  }
+  return J;
+}
+function pose(){
+  if(!skel)return;
+  const J=joints(),done={};
+  const delta=n=>{
+    if(!n||!skel[n])return I;
+    if(done[n])return done[n];
+    let d=delta(skel[n].parent);
+    if(turns[n]&&J[n]){
+      const R=euler(turns[n]),r=rot(R,J[n]);
+      d=mul(d,{R,t:J[n].map((x,k)=>x-r[k]),s:1});
+    }
+    return done[n]=d;
+  };
+  for(const pt of parts)for(const m of pt.meshes){
+    if(!m.bones.length)continue;
+    const sum=m.base.map(()=>[0,0,0,0]),at=m.base.map(v=>v.map((x,k)=>x+pt.auto[k]));
+    for(const b of m.bones){
+      const d=delta(b.name);
+      b.idx.forEach((i,j)=>{const q=apply(d,at[i]),w=b.w[j],a=sum[i];for(let k=0;k<3;k++)a[k]+=q[k]*w;a[3]+=w;});
+    }
+    m.v=sum.map((a,i)=>a[3]?[0,1,2].map(k=>a[k]/a[3]-pt.auto[k]):m.base[i]);
+    fill(m);
+  }
+}
+function listBones(){
+  if(!skel)return;
+  const names=Object.keys(joints()).filter(n=>skel[n]).sort(),old=boneSel.value;
+  boneSel.textContent="";
+  for(const n of names)boneSel.add(new Option(n));
+  if(names.includes(old))boneSel.value=old;
+}
+const panel=document.createElement("div");panel.className="panel";panel.hidden=true;
+cv.parentElement.after(panel);
+const boneSel=document.createElement("select");boneSel.style.width="100%";
+const sliders=["X","Y","Z"].map((axis,i)=>{
+  const l=document.createElement("label"),s=document.createElement("input");
+  s.type="range";s.min=-180;s.max=180;s.value=0;s.style.width="90%";
+  s.oninput=()=>{const r=turns[boneSel.value]||(turns[boneSel.value]=[0,0,0]);r[i]=s.value*Math.PI/180;pose();draw();};
+  l.style.display="block";l.append(axis+" ",s);return{l,s};
+});
+const showRot=()=>sliders.forEach((x,i)=>x.s.value=((turns[boneSel.value]||[])[i]||0)*180/Math.PI);
+boneSel.onchange=showRot;
+panel.append(boneSel,...sliders.map(x=>x.l),button("คืนท่าเดิม",()=>{turns={};showRot();pose();}));
+const skelInput=document.createElement("input");
+skelInput.type="file";skelInput.accept=".nif";skelInput.hidden=true;document.body.append(skelInput);
+skelInput.onchange=async()=>{
+  const file=skelInput.files[0];if(!file)return;
+  try{
+    const nodes=parseNIF(await file.arrayBuffer()).nodes;
+    if(!nodes.some(n=>n.name.startsWith("NPC ")))throw Error("ไฟล์นี้ไม่ใช่ skeleton ของ Skyrim");
+    skel=Object.fromEntries(nodes.map(n=>[n.name,n]));turns={};
+    panel.hidden=false;pose();align();fit();refresh();
+  }catch(e){el("info").textContent=file.name+": "+e.message;}
+  skelInput.value="";
+};
+bar.append(button("ใส่ Skeleton",()=>skelInput.click()));
+
+// lighting (the light follows the camera)
+const LIGHT={h:20,v:25,power:70,amb:35,warm:0};
+let light={...LIGHT};
+const lightPanel=document.createElement("div");lightPanel.className="panel";
+lightPanel.innerHTML="<h3>แสง</h3>";
+const lightSliders=[["h","ซ้าย-ขวา",-180,180],["v","สูง-ต่ำ",-90,90],["power","ความสว่าง",0,150],["amb","แสงรอบข้าง",0,100],["warm","โทนเย็น-อุ่น",-30,30]].map(([key,text,min,max])=>{
+  const l=document.createElement("label"),x=document.createElement("input");
+  x.type="range";x.min=min;x.max=max;x.value=light[key];x.style.width="100%";
+  x.oninput=()=>{light[key]=+x.value;draw();};
+  l.style.display="block";l.append(text,x);lightPanel.append(l);return[key,x];
+});
+lightPanel.append(button("คืนค่าแสง",()=>{light={...LIGHT};for(const[k,x]of lightSliders)x.value=light[k];}));
+cv.parentElement.after(lightPanel);
+
+// automatic textures from the chosen texture folder
+let autoOn=true,autoCache={};
+try{autoOn=localStorage.getItem("autoTex")!=="0";}catch(e){}
+const autoBtn=button("",()=>{
+  autoOn=!autoOn;
+  try{localStorage.setItem("autoTex",autoOn?"1":"0");}catch(e){}
+  if(autoOn){autoCache={};autoTex();}
+  else for(const pt of parts)for(const m of pt.meshes)if(m.fromAuto){m.tex=null;m.fromAuto=false;}
+  label();
+});
+const label=()=>autoBtn.textContent="Texture อัตโนมัติ: "+(autoOn?"เปิด":"ปิด");
+label();bar.append(autoBtn);
+async function autoTex(){
+  if(!autoOn||typeof Android==="undefined")return;
+  let missing=0;
+  for(const pt of parts)for(const m of pt.meshes){
+    if(m.tex||!m.path)continue;
+    try{
+      const key=m.path.toLowerCase();
+      if(!(key in autoCache)){
+        const data=Android.readTexture(m.path);
+        autoCache[key]=data?await loadTexture({name:m.file,arrayBuffer:async()=>Uint8Array.from(atob(data),c=>c.charCodeAt(0)).buffer}):null;
+      }
+      if(autoCache[key]&&autoOn){m.tex=autoCache[key];m.fromAuto=true;}else missing++;
+    }catch(e){missing++;}
+  }
+  refresh();
+  if(missing)el("info").textContent+=" · หา texture ไม่พบ "+missing+" รายการ";
+}
