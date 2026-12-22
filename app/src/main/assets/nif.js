@@ -1,0 +1,91 @@
+// Skyrim LE (Oldrim) NIF reader: version 20.2.0.7, BS version 83
+const I={R:[1,0,0,0,1,0,0,0,1],t:[0,0,0],s:1};
+const rot=(R,v)=>[0,1,2].map(i=>R[i*3]*v[0]+R[i*3+1]*v[1]+R[i*3+2]*v[2]);
+const apply=(m,v)=>rot(m.R,v).map((x,i)=>x*m.s+m.t[i]);
+function mul(a,b){
+  const R=[];
+  for(let i=0;i<3;i++)for(let j=0;j<3;j++)
+    R.push(a.R[i*3]*b.R[j]+a.R[i*3+1]*b.R[3+j]+a.R[i*3+2]*b.R[6+j]);
+  return {R,t:apply(a,b.t),s:a.s*b.s};
+}
+function parseNIF(buf){
+  const d=new DataView(buf),u=new Uint8Array(buf);let p=0;
+  const u8=()=>d.getUint8(p++);
+  const u16=()=>(p+=2,d.getUint16(p-2,true));
+  const u32=()=>(p+=4,d.getUint32(p-4,true));
+  const i32=()=>(p+=4,d.getInt32(p-4,true));
+  const f=()=>(p+=4,d.getFloat32(p-4,true));
+  const arr=(n,fn)=>Array.from({length:n},fn);
+  const str=n=>new TextDecoder().decode(u.subarray(p,p+=n));
+
+  while(p<u.length&&u[p++]!==10);
+  const ver=u32();u8();const uv=u32(),nb=u32(),bs=u32();
+  if(ver!==0x14020007||uv!==12||bs!==83)
+    throw Error("รองรับเฉพาะ NIF ของ Skyrim Oldrim (ไฟล์ SE ต้องแปลงก่อน)");
+  for(let i=0;i<3;i++){const n=u8();p+=n;}
+  const types=arr(u16(),()=>str(u32()));
+  const tIdx=arr(nb,u16),sizes=arr(nb,u32);
+  const ns=u32();u32();arr(ns,()=>str(u32()));arr(u32(),u32);
+  const off=[];for(const s of sizes){off.push(p);p+=s;}
+  const type=i=>types[tIdx[i]&0x7fff];
+  const seek=i=>p=off[i];
+  const xform=()=>{const R=arr(9,f),t=arr(3,f);return{R,t,s:f()};};
+  const av=()=>{ // NiAVObject
+    i32();const ne=u32();p+=ne*4;i32();const flags=u32();
+    const t=arr(3,f),R=arr(9,f),s=f();i32();
+    return{flags,m:{R,t,s}};
+  };
+
+  const nodes={},parent={},shapes=[];
+  for(let i=0;i<nb;i++){
+    const ty=type(i);seek(i);
+    if(ty.endsWith("Node")){
+      nodes[i]=av().m;
+      arr(u32(),i32).forEach(c=>parent[c]=i);
+    }else if(/^(BSLOD|BSSegmented)?(Ni|BS)?Tri(Shape|Strips)$/.test(ty)){
+      const o=av(),data=i32(),skin=i32();
+      shapes.push({i,o,data,skin});
+    }
+  }
+  const world=i=>{
+    let m=nodes[i]||I;
+    for(let k=parent[i];k!==undefined;k=parent[k])m=mul(nodes[k],m);
+    return m;
+  };
+
+  const out=[];
+  for(const sh of shapes){
+    if(sh.o.flags&1||sh.data<0)continue; // hidden
+    seek(sh.data);i32();
+    const nv=u16();p+=2;
+    let v=u8()?arr(nv,()=>[f(),f(),f()]):[];
+    const vf=u16();u32();
+    if(u8())p+=nv*12*(vf&0x1000?3:1);
+    p+=16;
+    if(u8())p+=nv*16;
+    p+=(vf&1)*nv*8+6;
+    const nt=u16(),tri=[];
+    if(type(sh.data)==="NiTriStripsData"){
+      const len=arr(u16(),u16);
+      if(u8())for(const L of len){
+        const s=arr(L,u16);
+        for(let k=0;k+2<L;k++){
+          const[a,b,c]=[s[k],s[k+1],s[k+2]];
+          if(a!==b&&b!==c&&a!==c)tri.push(...(k&1?[a,c,b]:[a,b,c]));
+        }
+      }
+    }else{
+      u32();if(u8())for(let k=0;k<nt*3;k++)tri.push(u16());
+    }
+    let m=mul(sh.i in parent?world(parent[sh.i]):I,sh.o.m);
+    if(sh.skin>=0){ // bind pose: bone world * (mesh-to-bone)
+      seek(sh.skin);const sd=i32();i32();i32();
+      const bones=arr(u32(),i32);
+      seek(sd);xform();const n=u32();u8();
+      if(n&&bones.length)m=mul(world(bones[0]),xform());
+    }
+    if(v.length&&tri.length)out.push({v:v.map(x=>apply(m,x)),tri});
+  }
+  if(!out.length)throw Error("ไม่พบ mesh ในไฟล์นี้");
+  return out;
+}
