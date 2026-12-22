@@ -53,14 +53,12 @@ function save(pt){try{localStorage.setItem("pos2:"+pt.name,JSON.stringify({off:p
 
 const posOf=pt=>pt.off.map((x,k)=>x+pt.auto[k]);
 const zSize=pt=>{let a=1e9,b=-1e9;for(const m of pt.meshes)for(const v of m.v){a=Math.min(a,v[2]);b=Math.max(b,v[2]);}return b-a;};
-// the body (tallest part) snaps to the head, hands and feet
 function align(){
   for(const pt of parts){pt.auto=[0,0,0];pt.seam=pt.seam||seamPoints(pt.meshes.map(m=>({v:m.base,tri:m.tri})));}
   const body=parts.reduce((a,b)=>!a||zSize(b)>zSize(a)?b:a,null);
   if(body&&zSize(body)>60)body.auto=seamOffset(body.seam,parts.filter(p=>p!==body).flatMap(p=>p.seam));
 }
 
-// camera is fitted only when parts are added, so dragging does not shift it
 function fit(){
   const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
   for(const pt of parts)for(const m of pt.meshes)for(const v of m.v)
@@ -72,7 +70,11 @@ function button(label,fn){
   const b=document.createElement("button");b.textContent=label;
   b.onclick=()=>{fn();refresh();};return b;
 }
-const moveBtn=button("โหมด: หมุน",()=>mode=(mode+1)%3);
+const MODE_NAMES=["โหมด: หมุน","โหมด: ย้ายชิ้น","โหมด: ย้ายทั้งตัว","โหมด: จัดท่า (Poser)"];
+const moveBtn=button(MODE_NAMES[0],()=>{
+  const maxMode=skel?4:3;
+  mode=(mode+1)%maxMode;
+});
 document.querySelector(".toolbar").append(moveBtn,
   button("หน้า",()=>{yaw=0;pitch=0;}),button("ข้าง",()=>{yaw=Math.PI/2;pitch=0;}),
   button("จัดกลาง",()=>{fit();zoom=1;pan=[0,0];}),
@@ -93,7 +95,6 @@ texInput.onchange=async()=>{
       const tex=await loadTexture(file),key=file.name.toLowerCase();
       texCache[key]=tex;
       const known=parts.some(pt=>pt.meshes.some(m=>m.file.toLowerCase()===key));
-      // manual choice: a single file with a different name goes to that material
       if(!known&&files.length===1&&texTarget)for(const m of texTarget){m.tex=tex;m.fromAuto=false;}
     }catch(e){errors.push(file.name+": "+e.message);}
   }
@@ -113,7 +114,7 @@ async function loadTexture(file){
   return tex;
 }
 
-function decodeDDS(buf){ // DXT1 / DXT3 / DXT5, top mip
+function decodeDDS(buf){
   const d=new DataView(buf),h=d.getUint32(12,true),w=d.getUint32(16,true);
   const cc=String.fromCharCode(...new Uint8Array(buf,84,4));
   if(!["DXT1","DXT3","DXT5"].includes(cc))throw Error("รองรับ DDS แบบ DXT1/3/5 เท่านั้น");
@@ -121,7 +122,7 @@ function decodeDDS(buf){ // DXT1 / DXT3 / DXT5, top mip
   const rgb=c=>[(c>>11)*255/31,((c>>5)&63)*255/63,(c&31)*255/31];
   let p=128;
   for(let y=0;y<h;y+=4)for(let x=0;x<w;x+=4){
-    if(cc!=="DXT1")p+=8; // alpha not needed for preview
+    if(cc!=="DXT1")p+=8;
     const a=d.getUint16(p,true),b=d.getUint16(p+2,true),bits=d.getUint32(p+4,true);p+=8;
     const A=rgb(a),B=rgb(b),four=cc!=="DXT1"||a>b;
     const pal=[A,B,A.map((v,i)=>four?(2*v+B[i])/3:(v+B[i])/2),four?A.map((v,i)=>(v+2*B[i])/3):[0,0,0]];
@@ -135,7 +136,7 @@ function decodeDDS(buf){ // DXT1 / DXT3 / DXT5, top mip
 
 function refresh(){
   listBones();
-  moveBtn.textContent=["โหมด: หมุน","โหมด: ย้ายชิ้น","โหมด: ย้ายทั้งตัว"][mode];
+  moveBtn.textContent=MODE_NAMES[mode]||MODE_NAMES[0];
   if(!parts.includes(sel))sel=parts[0]||null;
   const list=el("list");list.textContent="";
   parts.forEach((pt,i)=>{
@@ -164,6 +165,20 @@ function refresh(){
   draw();
 }
 
+// Project a 3D world point P into screen CSS pixels {x, y, z} inside #viewer
+function projectPoint(P){
+  const a=Math.cos(yaw),b=Math.sin(yaw),e=Math.cos(pitch),g=Math.sin(pitch);
+  const d=[P[0]-view.c[0],P[1]-view.c[1],P[2]-view.c[2]];
+  const qx=-a*d[0]+b*d[1];
+  const qy=g*b*d[0]+g*a*d[1]+e*d[2];
+  const qz=e*b*d[0]+e*a*d[1]-g*d[2];
+  const w=cv.clientWidth||1,h=cv.clientHeight||1;
+  const sc=1.8*zoom/view.size,asp=w/h;
+  const kx=sc/Math.max(asp,1),ky=sc*Math.min(asp,1);
+  const ndcX=qx*kx+pan[0],ndcY=qy*ky+pan[1];
+  return{x:(ndcX*0.5+0.5)*w,y:(0.5-ndcY*0.5)*h,z:qz};
+}
+
 function draw(){
   const h=light.h*Math.PI/180,v=light.v*Math.PI/180;
   gl.uniform3f(U("L"),Math.sin(h)*Math.cos(v),Math.sin(v),Math.cos(h)*Math.cos(v));
@@ -174,7 +189,6 @@ function draw(){
   const{c,size}=view;
   gl.uniform2f(U("o"),...pan);
   const a=Math.cos(yaw),b=Math.sin(yaw),e=Math.cos(pitch),g=Math.sin(pitch);
-  // NIF is Z-up, front = +Y. Column-major view rotation.
   gl.uniformMatrix3fv(U("r"),false,[-a,g*b,e*b, b,g*a,e*a, 0,e,-g]);
   const sc=1.8*zoom/size,asp=cv.width/cv.height;
   gl.uniform2f(U("k"),sc/Math.max(asp,1),sc*Math.min(asp,1));
@@ -188,11 +202,266 @@ function draw(){
       gl.drawArrays(gl.TRIANGLES,0,m.count);
     }
   }
+  renderJointPins();
+}
+
+// --- Direct Touch Poser & Hit-Testing ---
+let selBone="",poseAxis="xy",showAllBones=false,showPins=true,poseUndo=[];
+let posedJ={},boneOff={},pinMap=new Map(),dragTarget=null,downPos=[0,0],startRot=[0,0,0];
+
+const BONE_LABELS={
+  "NPC Head [Head]":"ศีรษะ (Head)",
+  "NPC Neck [Neck]":"คอ (Neck)",
+  "NPC Spine2 [Spn2]":"อกบน (Spine2)",
+  "NPC Spine1 [Spn1]":"กลางลำตัว (Spine1)",
+  "NPC Spine [Spn0]":"เอว (Spine)",
+  "NPC Pelvis [Pelv]":"สะโพก (Pelvis)",
+  "NPC COM [COM ]":"จุดศูนย์ถ่วง (COM)",
+  "NPC L Clavicle [LClv]":"ไหปลาร้าซ้าย (L Clavicle)",
+  "NPC R Clavicle [RClv]":"ไหปลาร้าขวา (R Clavicle)",
+  "NPC L UpperArm [LUar]":"ต้นแขนซ้าย (L UpperArm)",
+  "NPC R UpperArm [RUar]":"ต้นแขนขวา (R UpperArm)",
+  "NPC L Forearm [LLar]":"ปลายแขนซ้าย (L Forearm)",
+  "NPC R Forearm [RLar]":"ปลายแขนขวา (R Forearm)",
+  "NPC L Hand [LHnd]":"มือซ้าย (L Hand)",
+  "NPC R Hand [RHnd]":"มือขวา (R Hand)",
+  "NPC L Thigh [LThg]":"ต้นขาซ้าย (L Thigh)",
+  "NPC R Thigh [RThg]":"ต้นขาขวา (R Thigh)",
+  "NPC L Calf [LClf]":"น่องซ้าย (L Calf)",
+  "NPC R Calf [RClf]":"น่องขวา (R Calf)",
+  "NPC L Foot [Lft ]":"เท้าซ้าย (L Foot)",
+  "NPC R Foot [Rft ]":"เท้าขวา (R Foot)",
+  "NPC L Toe0 [LToe]":"ปลายเท้าซ้าย (L Toe)",
+  "NPC R Toe0 [RToe]":"ปลายเท้าขวา (R Toe)"
+};
+const prettyBone=n=>BONE_LABELS[n]||n.replace(/^NPC\s+/,"");
+const isMajorBone=n=>{
+  if(n in BONE_LABELS)return true;
+  if(/Twist|Finger|Weapon|Shield|Quiver|Magic|Skirt|Breast|Butt|Belly|Root/i.test(n))return false;
+  return /Head|Neck|Spine|Pelvis|Clavicle|UpperArm|Forearm|Hand|Thigh|Calf|Foot|Toe/i.test(n);
+};
+
+// Hit-test either a visible joint pin OR the closest mesh vertex's dominant bone
+function pickBoneAt(clientX,clientY){
+  if(!skel)return null;
+  const rect=cv.getBoundingClientRect();
+  const tx=clientX-rect.left,ty=clientY-rect.top;
+
+  // 1. Check joint pins first (within 28px)
+  let bestPin=null,bestPinDist=28;
+  for(const [name,pos] of Object.entries(posedJ)){
+    if(!skel[name])continue;
+    if(!showAllBones&&!isMajorBone(name)&&name!==selBone)continue;
+    const off=boneOff[name]||[0,0,0];
+    const p=projectPoint(pos.map((x,k)=>x+off[k]));
+    const dist=Math.hypot(p.x-tx,p.y-ty);
+    if(dist<bestPinDist){bestPinDist=dist;bestPin=name;}
+  }
+  if(bestPin)return bestPin;
+
+  // 2. Fallback: find closest skinned mesh vertex under finger & get its main bone
+  let bestBone=null,bestScore=Infinity;
+  for(const pt of parts){
+    if(!pt.on)continue;
+    const off=posOf(pt);
+    for(const m of pt.meshes){
+      if(!m.bones||!m.bones.length)continue;
+      // Map each vertex index to its highest-weight bone
+      const domBone=new Array(m.v.length).fill(null);
+      const domW=new Float32Array(m.v.length);
+      for(const b of m.bones){
+        if(!skel[b.name])continue;
+        b.idx.forEach((vi,j)=>{
+          if(b.w[j]>domW[vi]){domW[vi]=b.w[j];domBone[vi]=b.name;}
+        });
+      }
+      const step=m.v.length>4000?2:1;
+      for(let i=0;i<m.v.length;i+=step){
+        if(!domBone[i])continue;
+        const p=projectPoint([m.v[i][0]+off[0],m.v[i][1]+off[1],m.v[i][2]+off[2]]);
+        const d2=(p.x-tx)**2+(p.y-ty)**2;
+        if(d2<1100){ // ~33px tap radius
+          // Favor closer-to-camera vertices when tapping overlapping parts
+          const score=d2-p.z*0.35;
+          if(score<bestScore){bestScore=score;bestBone=domBone[i];}
+        }
+      }
+    }
+  }
+  return bestBone;
+}
+
+function selectBone(name){
+  if(!name||!skel||!skel[name])return;
+  selBone=name;
+  if([...boneSel.options].some(o=>o.value===name))boneSel.value=name;
+  showRot();
+  syncPoserUI();
+  draw();
 }
 
 const touch=new Map();
-cv.onpointerdown=e=>{drag=[0,0,0];for(const pt of parts)pt.start=pt.off;cv.setPointerCapture(e.pointerId);touch.set(e.pointerId,e);};
-cv.onpointerup=cv.onpointercancel=e=>{touch.delete(e.pointerId);if(mode===1)picked().forEach(save);};
+cv.onpointerdown=e=>{
+  drag=[0,0,0];
+  for(const pt of parts)pt.start=pt.off;
+  cv.setPointerCapture(e.pointerId);
+  touch.set(e.pointerId,e);
+  downPos=[e.clientX,e.clientY];
+
+  if(touch.size===1&&mode===3&&skel){
+    const hit=pickBoneAt(e.clientX,e.clientY);
+    if(hit){
+      dragTarget="bone";
+      poseUndo.push(JSON.stringify(turns));
+      if(poseUndo.length>30)poseUndo.shift();
+      selectBone(hit);
+      startRot=[...(turns[hit]||[0,0,0])];
+    }else{
+      dragTarget="camera";
+    }
+  }else{
+    dragTarget=null;
+  }
+};
+cv.onpointerup=cv.onpointercancel=e=>{
+  touch.delete(e.pointerId);
+  if(mode===1)picked().forEach(save);
+  dragTarget=null;
+};
+cv.onpointermove=e=>{
+  const old=touch.get(e.pointerId);if(!old)return;
+  const other=[...touch.values()].find(t=>t.pointerId!==e.pointerId);
+  if(other){
+    const dist=t=>Math.hypot(t.clientX-other.clientX,t.clientY-other.clientY);
+    const ratio=dist(e)/(dist(old)||1);
+    zoom*=ratio;pan=pan.map(x=>x*ratio);
+  }else if(mode===3&&dragTarget==="bone"&&selBone){
+    const dx=e.clientX-downPos[0],dy=e.clientY-downPos[1];
+    const r=turns[selBone]||(turns[selBone]=[0,0,0]);
+    const spd=0.012;
+    if(poseAxis==="xy"){
+      r[0]=Math.max(-Math.PI,Math.min(Math.PI,startRot[0]+dy*spd));
+      r[2]=Math.max(-Math.PI,Math.min(Math.PI,startRot[2]+dx*spd));
+    }else{
+      const idx={x:0,y:1,z:2}[poseAxis];
+      r[idx]=Math.max(-Math.PI,Math.min(Math.PI,startRot[idx]+(dx-dy)*spd));
+    }
+    pose();showRot();syncPoserUI();
+  }else if(mode===2){
+    pan[0]+=(e.clientX-old.clientX)*2/cv.clientWidth;
+    pan[1]-=(e.clientY-old.clientY)*2/cv.clientHeight;
+  }else if(mode===1){
+    if(picked().length){
+      const asp=cv.clientWidth/cv.clientHeight,sc=1.8*zoom/view.size;
+      const X=(e.clientX-old.clientX)*2/cv.clientWidth/(sc/Math.max(asp,1));
+      const Y=-(e.clientY-old.clientY)*2/cv.clientHeight/(sc*Math.min(asp,1));
+      const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),g=Math.sin(pitch);
+      const right=[-a,b,0],up=[g*b,g*a,c];
+      drag=drag.map((v,k)=>v+right[k]*X+up[k]*Y);
+      for(const pt of picked())pt.off=pt.start.map((v,k)=>v+(snap?Math.round(drag[k]/snap)*snap:drag[k]));
+    }
+  }else{
+    yaw+=(e.clientX-old.clientX)*.01;
+    pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-old.clientY)*.01));
+  }
+  touch.set(e.pointerId,e);draw();
+};
+
+// selection, snap, pivot
+let drag=[0,0,0],snap=0,skel=null,turns={};
+function picked(){const t=parts.filter(p=>p.pick);return (t.length?t:sel?[sel]:[]).filter(p=>!p.lock);}
+const bar=document.querySelector(".toolbar");
+const snapBtn=button("Snap: ปิด",()=>{snap={0:0.5,0.5:1,1:5,5:0}[snap];snapBtn.textContent="Snap: "+(snap||"ปิด");});
+bar.append(snapBtn,button("แกนกลาง = ชิ้นที่ติ๊ก",()=>{
+  const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
+  for(const pt of picked())for(const m of pt.meshes)for(const v of m.v)
+    for(let k=0;k<3;k++){const x=v[k]+posOf(pt)[k];lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}
+  if(lo[0]<=hi[0]){view.c=lo.map((x,k)=>(x+hi[k])/2);pan=[0,0];}
+}));
+const dot=document.createElement("div");
+dot.style.cssText="position:absolute;width:12px;height:12px;margin:-6px;border:2px solid #fd5;border-radius:50%;pointer-events:none;z-index:2";
+cv.parentElement.style.position="relative";cv.parentElement.append(dot);
+
+// Joint pin overlay layer inside #viewer
+const pinLayer=document.createElement("div");
+pinLayer.style.cssText="position:absolute;inset:0;pointer-events:none;overflow:hidden;z-index:3";
+cv.parentElement.append(pinLayer);
+
+function renderJointPins(){
+  if(!skel||!showPins){pinLayer.style.display="none";return;}
+  pinLayer.style.display="block";
+  const active=new Set();
+  for(const [name,pos] of Object.entries(posedJ)){
+    if(!skel[name])continue;
+    if(!showAllBones&&!isMajorBone(name)&&name!==selBone)continue;
+    active.add(name);
+    let elPin=pinMap.get(name);
+    if(!elPin){
+      elPin=document.createElement("div");
+      elPin.style.cssText="position:absolute;transform:translate(-50%,-50%);border-radius:50%;transition:width .1s,height .1s";
+      pinLayer.append(elPin);
+      pinMap.set(name,elPin);
+    }
+    const off=boneOff[name]||[0,0,0];
+    const p=projectPoint(pos.map((x,k)=>x+off[k]));
+    const isSel=name===selBone;
+    const isEdited=!!turns[name]&&turns[name].some(v=>Math.abs(v)>0.005);
+    const sz=isSel?18:isEdited?12:10;
+    elPin.style.left=p.x+"px";
+    elPin.style.top=p.y+"px";
+    elPin.style.width=sz+"px";
+    elPin.style.height=sz+"px";
+    elPin.style.background=isSel?"rgba(0,229,255,0.85)":isEdited?"rgba(255,196,0,0.8)":"rgba(255,255,255,0.45)";
+    elPin.style.border=isSel?"2px solid #fff":"1.5px solid #11151c";
+    elPin.style.boxShadow=isSel?"0 0 10px #00e5ff":"none";
+    elPin.style.zIndex=isSel?"10":"1";
+  }
+  for(const [name,elPin] of pinMap.entries()){
+    if(!active.has(name)){elPin.remove();pinMap.delete(name);}
+  }
+}
+
+// skeleton and posing
+const inv=m=>{const R=[0,3,6,1,4,7,2,5,8].map(i=>m.R[i]);return{R,t:rot(R,m.t).map(x=>-x/m.s),s:1/m.s};};
+function euler([x,y,z]){
+  const turn=(i,a)=>{const R=[1,0,0,0,1,0,0,0,1],j=(i+1)%3,k=(i+2)%3,c=Math.cos(a),s=Math.sin(a);
+    R[j*4]=R[k*4]=c;R[j*3+k]=-s;R[k*3+j]=s;return{R,t:[0,0,0],s:1};};
+  return mul(turn(2,z),mul(turn(1,y),turn(0,x))).R;
+}
+function joints(){
+  const J={};boneOff={};
+  for(const pt of parts)for(const m of pt.meshes){
+    if(!m.bones.length)continue;
+    const toModel=mul(m.bones[0].world,m.bones[0].x);
+    for(const b of m.bones)if(!J[b.name]){
+      J[b.name]=apply(toModel,inv(b.x).t).map((x,k)=>x+pt.auto[k]);
+      boneOff[b.name]=pt.off;
+    }
+  }
+  return J;
+}
+function pose(){
+  if(!skel)return;
+  const J=joints(),done={};
+  const delta=n=>{
+    if(!n||!skel[n])return I;
+    if(done[n])return done[n];
+    let d=delta(skel[n].parent);
+    if(turns[n]&&J[n]){
+      const R=euler(turns[n]),r=rot(R,J[n]);
+      d=mul(d,{R,t:J[n].map((x,k)=>x-r[k]),s:1});
+    }
+    return done[n]=d;
+  };
+  posedJ={};
+  for(const n of Object.keys(J))if(skel[n])posedJ[n]=apply(delta(skel[n].parent),J[n]);
+
+  for(const pt of parts)for(const m of pt.meshes){
+    if(!m.bones.length)continue;
+    const sum=m.base.map(()=>[0,0,0,0]),at=m.base.map(v=>v.map((x,k)=>x+pt.auto[k]));
+    for(const b of m.bones){
+      const d=delta(b.name);
+      b.idx.forave);};
 cv.onpointermove=e=>{
   const old=touch.get(e.pointerId);if(!old)return;
   const other=[...touch.values()].find(t=>t.pointerId!==e.pointerId);
