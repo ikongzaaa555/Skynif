@@ -68,7 +68,10 @@ document.querySelector(".toolbar").style.flexWrap="wrap";
 const texInput=document.createElement("input");
 texInput.type="file";texInput.hidden=true;document.body.append(texInput);
 let texTarget=null;
-texInput.multiple=true;
+texInput.multiple=true;texInput.accept=".dds,.png,.jpg";
+document.querySelector(".toolbar").append(
+  button("ตั้งโฟลเดอร์ Mesh",()=>Android.setFolder("mesh")),
+  button("ตั้งโฟลเดอร์ Texture",()=>Android.setFolder("texture")));
 texInput.onchange=async()=>{
   const files=[...texInput.files],errors=[];
   for(const file of files){
