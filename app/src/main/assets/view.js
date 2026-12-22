@@ -10,21 +10,56 @@ void main(){vec3 m=normalize(N);if(m.z<0.0)m=-m;vec3 l=vec3(amb)+power*max(dot(m
 gl.linkProgram(prog);gl.useProgram(prog);gl.enable(gl.DEPTH_TEST);
 const U=x=>gl.getUniformLocation(prog,x);
 
-function fill(o){ // unindexed, smooth normals
-  const mesh=o,nr=mesh.v.map(()=>[0,0,0]),t=mesh.tri;
-  for(let i=0;i<t.length;i+=3){
-    const[a,b,c]=[0,1,2].map(j=>mesh.v[t[i+j]]);
-    const e=b.map((x,j)=>x-a[j]),g=c.map((x,j)=>x-a[j]);
-    const n=[e[1]*g[2]-e[2]*g[1],e[2]*g[0]-e[0]*g[2],e[0]*g[1]-e[1]*g[0]];
-    for(let j=0;j<3;j++)for(let k=0;k<3;k++)nr[t[i+j]][k]+=n[k];
+// Zero-allocation normal computation & VBO sub-data upload
+function fill(o){
+  const v=o.vF32,nr=o.nrF32,t=o.tri,data=o.vboData;
+  nr.fill(0);
+  for(let i=0,len=t.length;i<len;i+=3){
+    const ia=t[i]*3,ib=t[i+1]*3,ic=t[i+2]*3;
+    const ax=v[ia],ay=v[ia+1],az=v[ia+2];
+    const ex=v[ib]-ax,ey=v[ib+1]-ay,ez=v[ib+2]-az;
+    const gx=v[ic]-ax,gy=v[ic+1]-ay,gz=v[ic+2]-az;
+    const nx=ey*gz-ez*gy,ny=ez*gx-ex*gz,nz=ex*gy-ey*gx;
+    nr[ia]+=nx;nr[ia+1]+=ny;nr[ia+2]+=nz;
+    nr[ib]+=nx;nr[ib+1]+=ny;nr[ib+2]+=nz;
+    nr[ic]+=nx;nr[ic+1]+=ny;nr[ic+2]+=nz;
   }
-  const data=new Float32Array(t.flatMap(i=>[...mesh.v[i],...nr[i],...(mesh.uvs?mesh.uvs[i]:[0,0])]));
+  for(let i=0,len=t.length;i<len;i++){
+    const vi=t[i]*3,di=i*8;
+    data[di]=v[vi];data[di+1]=v[vi+1];data[di+2]=v[vi+2];
+    data[di+3]=nr[vi];data[di+4]=nr[vi+1];data[di+5]=nr[vi+2];
+  }
   gl.bindBuffer(gl.ARRAY_BUFFER,o.vb);
-  gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+  gl.bufferSubData(gl.ARRAY_BUFFER,0,data);
 }
+
 function upload(mesh){
-  const o={vb:gl.createBuffer(),count:mesh.tri.length,v:mesh.v,base:mesh.v,raw:mesh.raw,bones:mesh.bones,tri:mesh.tri,uvs:mesh.uv,uv:!!mesh.uv,path:mesh.path||"",file:(mesh.path||"").split(/[\\\/]/).pop()};
-  fill(o);return o;
+  const nv=mesh.v.length,nt=mesh.tri.length;
+  const baseF32=new Float32Array(nv*3),vF32=new Float32Array(nv*3),nrF32=new Float32Array(nv*3);
+  for(let i=0;i<nv;i++){
+    const p=mesh.v[i],k=i*3;
+    baseF32[k]=vF32[k]=p[0];
+    baseF32[k+1]=vF32[k+1]=p[1];
+    baseF32[k+2]=vF32[k+2]=p[2];
+  }
+  const vboData=new Float32Array(nt*8);
+  if(mesh.uv){
+    for(let i=0;i<nt;i++){
+      const uv=mesh.uv[mesh.tri[i]],di=i*8;
+      vboData[di+6]=uv[0];vboData[di+7]=uv[1];
+    }
+  }
+  const vb=gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER,vb);
+  gl.bufferData(gl.ARRAY_BUFFER,vboData,gl.DYNAMIC_DRAW);
+  const boneSet=new Set((mesh.bones||[]).map(b=>b.name));
+  const o={
+    vb,count:nt,v:mesh.v,base:mesh.v,baseF32,vF32,nrF32,vboData,
+    raw:mesh.raw,bones:mesh.bones,boneSet,tri:mesh.tri,
+    uvs:mesh.uv,uv:!!mesh.uv,path:mesh.path||"",file:(mesh.path||"").split(/[\\\/]/).pop()
+  };
+  fill(o);
+  return o;
 }
 
 async function addFiles(input){
@@ -36,7 +71,7 @@ async function addFiles(input){
       parts.push({name:file.name,meshes,on:true,...saved(file.name),col:COLORS[nextColor++%COLORS.length]});
     }catch(e){errors.push(file.name+": "+e.message);}
   }
-  input.value="";applyCache();align();pose();fit();refresh();
+  input.value="";applyCache();align();invalidateJoints();pose();fit();refresh();
   await autoTex();
   if(errors.length)document.getElementById("info").textContent=errors.join(" | ");
 }
@@ -52,7 +87,7 @@ function saved(name){
 function save(pt){try{localStorage.setItem("pos2:"+pt.name,JSON.stringify({off:pt.off,lock:pt.lock}));}catch(e){}}
 
 const posOf=pt=>pt.off.map((x,k)=>x+pt.auto[k]);
-const zSize=pt=>{let a=1e9,b=-1e9;for(const m of pt.meshes)for(const v of m.v){a=Math.min(a,v[2]);b=Math.max(b,v[2]);}return b-a;};
+const zSize=pt=>{let a=1e9,b=-1e9;for(const m of pt.meshes){const v=m.vF32;for(let i=2;i<v.length;i+=3){if(v[i]<a)a=v[i];if(v[i]>b)b=v[i];}}return b-a;};
 function align(){
   for(const pt of parts){pt.auto=[0,0,0];pt.seam=pt.seam||seamPoints(pt.meshes.map(m=>({v:m.base,tri:m.tri})));}
   const body=parts.reduce((a,b)=>!a||zSize(b)>zSize(a)?b:a,null);
@@ -61,8 +96,15 @@ function align(){
 
 function fit(){
   const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
-  for(const pt of parts)for(const m of pt.meshes)for(const v of m.v)
-    for(let k=0;k<3;k++){const x=v[k]+posOf(pt)[k];lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}
+  for(const pt of parts){
+    const off=posOf(pt);
+    for(const m of pt.meshes){
+      const v=m.vF32;
+      for(let i=0;i<v.length;i+=3){
+        for(let k=0;k<3;k++){const x=v[i+k]+off[k];if(x<lo[k])lo[k]=x;if(x>hi[k])hi[k]=x;}
+      }
+    }
+  }
   if(lo[0]<=hi[0])view={c:lo.map((x,k)=>(x+hi[k])/2),size:Math.max(...hi.map((x,k)=>x-lo[k]))||1};
 }
 
@@ -150,7 +192,7 @@ function refresh(){
       button(pt.lock?"🔒":"🔓",()=>{pt.lock=!pt.lock;save(pt);}),
       button("คืน",()=>{if(!pt.lock){pt.off=[0,0,0];save(pt);}}),
       button(pt.on?"ซ่อน":"แสดง",()=>pt.on=!pt.on),
-      button("✕",()=>{parts.splice(i,1);align();pose();}));
+      button("✕",()=>{parts.splice(i,1);align();invalidateJoints();pose();}));
     list.append(row);
     for(const file of new Set(pt.meshes.map(m=>m.file))){
       const sub=document.createElement("div"),label=document.createElement("span");
@@ -168,10 +210,10 @@ function refresh(){
 // Project a 3D world point P into screen CSS pixels {x, y, z} inside #viewer
 function projectPoint(P){
   const a=Math.cos(yaw),b=Math.sin(yaw),e=Math.cos(pitch),g=Math.sin(pitch);
-  const d=[P[0]-view.c[0],P[1]-view.c[1],P[2]-view.c[2]];
-  const qx=-a*d[0]+b*d[1];
-  const qy=g*b*d[0]+g*a*d[1]+e*d[2];
-  const qz=e*b*d[0]+e*a*d[1]-g*d[2];
+  const d0=P[0]-view.c[0],d1=P[1]-view.c[1],d2=P[2]-view.c[2];
+  const qx=-a*d0+b*d1;
+  const qy=g*b*d0+g*a*d1+e*d2;
+  const qz=e*b*d0+e*a*d1-g*d2;
   const w=cv.clientWidth||1,h=cv.clientHeight||1;
   const sc=1.8*zoom/view.size,asp=w/h;
   const kx=sc/Math.max(asp,1),ky=sc*Math.min(asp,1);
@@ -179,12 +221,26 @@ function projectPoint(P){
   return{x:(ndcX*0.5+0.5)*w,y:(0.5-ndcY*0.5)*h,z:qz};
 }
 
+// Unproject screen CSS pixel delta (dx, dy) into 3D world displacement vector perpendicular to camera
+function screenDeltaToWorld(dx,dy){
+  const w=cv.clientWidth||1,h=cv.clientHeight||1;
+  const sc=1.8*zoom/view.size,asp=w/h;
+  const kx=sc/Math.max(asp,1),ky=sc*Math.min(asp,1);
+  const X=(dx*2/w)/kx;
+  const Y=-(dy*2/h)/ky;
+  const a=Math.cos(yaw),b=Math.sin(yaw),e=Math.cos(pitch),g=Math.sin(pitch);
+  const right=[-a,b,0],up=[g*b,g*a,e];
+  return[right[0]*X+up[0]*Y,right[1]*X+up[1]*Y,right[2]*X+up[2]*Y];
+}
+
+let lastW=0,lastH=0;
 function draw(){
   const h=light.h*Math.PI/180,v=light.v*Math.PI/180;
   gl.uniform3f(U("L"),Math.sin(h)*Math.cos(v),Math.sin(v),Math.cos(h)*Math.cos(v));
   for(const k of ["amb","power","warm"])gl.uniform1f(U(k),light[k]/100);
   dot.style.left=50+pan[0]*50+"%";dot.style.top=50-pan[1]*50+"%";
-  cv.width=cv.clientWidth*devicePixelRatio;cv.height=cv.clientHeight*devicePixelRatio;
+  const cw=Math.round(cv.clientWidth*devicePixelRatio),ch=Math.round(cv.clientHeight*devicePixelRatio);
+  if(cw!==lastW||ch!==lastH){cv.width=lastW=cw;cv.height=lastH=ch;}
   gl.viewport(0,0,cv.width,cv.height);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   const{c,size}=view;
   gl.uniform2f(U("o"),...pan);
@@ -193,7 +249,8 @@ function draw(){
   const sc=1.8*zoom/size,asp=cv.width/cv.height;
   gl.uniform2f(U("k"),sc/Math.max(asp,1),sc*Math.min(asp,1));
   for(const pt of parts)if(pt.on){
-    gl.uniform3f(U("c"),...c.map((x,k)=>x-posOf(pt)[k]));gl.uniform3fv(U("col"),pt.col);
+    const off=posOf(pt);
+    gl.uniform3f(U("c"),c[0]-off[0],c[1]-off[1],c[2]-off[2]);gl.uniform3fv(U("col"),pt.col);
     for(const m of pt.meshes){
       gl.uniform1f(U("use"),m.tex&&m.uv?1:0);if(m.tex)gl.bindTexture(gl.TEXTURE_2D,m.tex);
       gl.bindBuffer(gl.ARRAY_BUFFER,m.vb);
@@ -205,9 +262,340 @@ function draw(){
   renderJointPins();
 }
 
+// --- 3D Vector & Rotation Math for Analytical Two-Bone IK & CCD ---
+const vAdd=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]];
+const vSub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const vScale=(a,s)=>[a[0]*s,a[1]*s,a[2]*s];
+const vDot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const vCross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];
+const vLen=a=>Math.hypot(a[0],a[1],a[2]);
+const vNorm=a=>{const L=vLen(a)||1;return[a[0]/L,a[1]/L,a[2]/L];};
+
+function rotFromTo(u,v){
+  const d=Math.max(-1,Math.min(1,vDot(u,v)));
+  if(d>0.99999)return[1,0,0,0,1,0,0,0,1];
+  if(d<-0.99999){
+    let ax=Math.abs(u[0])<0.9?[1,0,0]:[0,1,0];
+    ax=vNorm(vCross(u,ax));
+    const x=ax[0],y=ax[1],z=ax[2];
+    return[2*x*x-1,2*x*y,2*x*z, 2*x*y,2*y*y-1,2*y*z, 2*x*z,2*y*z,2*z*z-1];
+  }
+  const c=vCross(u,v),s=vLen(c),k=vNorm(c);
+  const x=k[0],y=k[1],z=k[2],t=1-d;
+  return[
+    t*x*x+d,   t*x*y-s*z, t*x*z+s*y,
+    t*x*y+s*z, t*y*y+d,   t*y*z-s*x,
+    t*x*z-s*y, t*y*z+s*x, t*z*z+d
+  ];
+}
+
+function mulR(A,B){
+  const R=new Array(9);
+  for(let i=0;i<3;i++)for(let j=0;j<3;j++)
+    R[i*3+j]=A[i*3]*B[j]+A[i*3+1]*B[3+j]+A[i*3+2]*B[6+j];
+  return R;
+}
+
+function matToEuler(R){
+  const sy=Math.max(-1,Math.min(1,-R[6]));
+  const y=Math.asin(sy);
+  let x,z;
+  if(Math.abs(sy)<0.9999){
+    x=Math.atan2(R[7],R[8]);
+    z=Math.atan2(R[3],R[0]);
+  }else{
+    x=Math.atan2(-R[5],R[4]);
+    z=0;
+  }
+  return[x,y,z];
+}
+
+// --- IK Chains, Pins, Foot Pinning, & Weight-Distribution Coupling ---
+const FOOT_L="NPC L Foot [Lft ]";
+const FOOT_R="NPC R Foot [Rft ]";
+
+const IK_CHAINS={
+  "NPC L Hand [LHnd]":{
+    label:"แขนซ้าย (L Arm IK)",
+    root:"NPC L UpperArm [LUar]",
+    mid:"NPC L Forearm [LLar]",
+    end:"NPC L Hand [LHnd]",
+    poleHint:[0,-1,-0.3],
+    pinColor:"#22d3ee"
+  },
+  "NPC R Hand [RHnd]":{
+    label:"แขนขวา (R Arm IK)",
+    root:"NPC R UpperArm [RUar]",
+    mid:"NPC R Forearm [RLar]",
+    end:"NPC R Hand [RHnd]",
+    poleHint:[0,-1,-0.3],
+    pinColor:"#22d3ee"
+  },
+  [FOOT_L]:{
+    label:"ขาซ้าย (L Leg IK)",
+    root:"NPC L Thigh [LThg]",
+    mid:"NPC L Calf [LClf]",
+    end:FOOT_L,
+    poleHint:[0,1,0],
+    pinColor:"#4ade80"
+  },
+  [FOOT_R]:{
+    label:"ขาขวา (R Leg IK)",
+    root:"NPC R Thigh [RThg]",
+    mid:"NPC R Calf [RClf]",
+    end:FOOT_R,
+    poleHint:[0,1,0],
+    pinColor:"#4ade80"
+  },
+  "NPC Head [Head]":{
+    label:"ศีรษะและลำตัวบน (Head/Spine IK)",
+    chain:["NPC Spine [Spn0]","NPC Spine1 [Spn1]","NPC Spine2 [Spn2]","NPC Neck [Neck]"],
+    end:"NPC Head [Head]",
+    pinColor:"#f472b6"
+  },
+  "NPC Pelvis [Pelv]":{
+    label:"สะโพก / ย่อตัว (Hip Center IK)",
+    isHip:true,
+    pinColor:"#fbbf24"
+  }
+};
+
+const BONE_TO_IK={
+  "NPC L UpperArm [LUar]":"NPC L Hand [LHnd]",
+  "NPC L Forearm [LLar]":"NPC L Hand [LHnd]",
+  "NPC L Hand [LHnd]":"NPC L Hand [LHnd]",
+  "NPC R UpperArm [RUar]":"NPC R Hand [RHnd]",
+  "NPC R Forearm [RLar]":"NPC R Hand [RHnd]",
+  "NPC R Hand [RHnd]":"NPC R Hand [RHnd]",
+  "NPC L Thigh [LThg]":FOOT_L,
+  "NPC L Calf [LClf]":FOOT_L,
+  [FOOT_L]:FOOT_L,
+  "NPC L Toe0 [LToe]":FOOT_L,
+  "NPC R Thigh [RThg]":FOOT_R,
+  "NPC R Calf [RClf]":FOOT_R,
+  [FOOT_R]:FOOT_R,
+  "NPC R Toe0 [RToe]":FOOT_R,
+  "NPC Head [Head]":"NPC Head [Head]",
+  "NPC Neck [Neck]":"NPC Head [Head]",
+  "NPC Spine2 [Spn2]":"NPC Head [Head]",
+  "NPC Pelvis [Pelv]":"NPC Pelvis [Pelv]",
+  "NPC Spine [Spn0]":"NPC Pelvis [Pelv]",
+  "NPC COM [COM ]":"NPC Pelvis [Pelv]"
+};
+
+// Pin Foot State: when true, foot stays locked at pinnedFootPos[bone] even when dragging hip/arms/head
+let pinFoot={L:true,R:true};
+let pinnedFootPos={L:null,R:null};
+let hipOffset=[0,0,0];
+
+function capturePinnedFeet(){
+  if(!skel)return;
+  const J=joints();
+  if(pinFoot.L&&!pinnedFootPos.L&&(posedJ[FOOT_L]||J[FOOT_L])){
+    pinnedFootPos.L=[...(posedJ[FOOT_L]||J[FOOT_L])];
+  }
+  if(pinFoot.R&&!pinnedFootPos.R&&(posedJ[FOOT_R]||J[FOOT_R])){
+    pinnedFootPos.R=[...(posedJ[FOOT_R]||J[FOOT_R])];
+  }
+}
+
+function enforcePinnedFeet(excludeBone){
+  if(!skel)return;
+  capturePinnedFeet();
+  if(pinFoot.L&&pinnedFootPos.L&&excludeBone!==FOOT_L){
+    solveTwoBoneIK("NPC L Thigh [LThg]","NPC L Calf [LClf]",FOOT_L,pinnedFootPos.L);
+  }
+  if(pinFoot.R&&pinnedFootPos.R&&excludeBone!==FOOT_R){
+    solveTwoBoneIK("NPC R Thigh [RThg]","NPC R Calf [RClf]",FOOT_R,pinnedFootPos.R);
+  }
+}
+
+// Natural weight distribution coupling
+function applyWeightCoupling(endBone,goal,restEnd){
+  if(!weightFollow||!skel)return;
+  const J=joints();
+  const disp=vSub(goal,restEnd);
+  const scale=1/(view.size||120);
+
+  if(endBone==="NPC L Hand [LHnd]"||endBone==="NPC R Hand [RHnd]"){
+    const isL=endBone.startsWith("NPC L");
+    const clav=isL?"NPC L Clavicle [LClv]":"NPC R Clavicle [RClv]";
+    const sign=isL?1:-1;
+    const lift=Math.max(0,disp[2]*scale*1.6);
+    const reachFwd=disp[1]*scale*0.9;
+    const reachAcross=-sign*disp[0]*scale*0.8;
+    if(skel[clav]&&J[clav]){
+      turns[clav]=[
+        Math.max(-0.35,Math.min(0.45,reachFwd*0.35)),
+        Math.max(-0.4,Math.min(0.4,sign*lift*0.55)),
+        Math.max(-0.45,Math.min(0.45,reachAcross*0.45))
+      ];
+    }
+    if(skel["NPC Spine2 [Spn2]"]&&J["NPC Spine2 [Spn2]"]){
+      const prev=turns["NPC Spine2 [Spn2]"]||[0,0,0];
+      turns["NPC Spine2 [Spn2]"]=[
+        Math.max(-0.35,Math.min(0.4,prev[0]*0.5+reachFwd*0.28)),
+        prev[1],
+        Math.max(-0.45,Math.min(0.45,prev[2]*0.5+sign*reachAcross*0.38))
+      ];
+    }
+  }else if(endBone===FOOT_L||endBone===FOOT_R){
+    const isL=endBone===FOOT_L;
+    const sign=isL?1:-1;
+    const liftZ=Math.max(0,disp[2]*scale*1.2);
+    const strideY=disp[1]*scale*0.7;
+    if(skel["NPC Pelvis [Pelv]"]&&J["NPC Pelvis [Pelv]"]){
+      turns["NPC Pelvis [Pelv]"]=[
+        Math.max(-0.25,Math.min(0.25,-strideY*0.25)),
+        Math.max(-0.25,Math.min(0.25,sign*liftZ*0.32)),
+        Math.max(-0.25,Math.min(0.25,sign*strideY*0.2))
+      ];
+    }
+  }
+}
+
+// Analytical Two-Bone IK Solver
+function solveTwoBoneIK(rootName,midName,endName,targetWorld){
+  const J=joints();
+  if(!skel[rootName]||!skel[midName]||!skel[endName]||!J[rootName]||!J[midName]||!J[endName])return;
+
+  delete turns[rootName];
+  delete turns[midName];
+
+  const parentDelta=getDelta(skel[rootName].parent,J);
+  const invParentR=[0,3,6,1,4,7,2,5,8].map(i=>parentDelta.R[i]);
+
+  const A=apply(parentDelta,J[rootName]);
+  const B0=apply(parentDelta,J[midName]);
+  const C0=apply(parentDelta,J[endName]);
+
+  const vAB0=vSub(B0,A),vBC0=vSub(C0,B0);
+  const l1=vLen(vAB0),l2=vLen(vBC0);
+  if(l1<1e-4||l2<1e-4)return;
+
+  const toT=vSub(targetWorld,A);
+  const maxReach=(l1+l2)*0.996;
+  const minReach=Math.abs(l1-l2)+0.5;
+  const dist=Math.max(minReach,Math.min(maxReach,vLen(toT)));
+  const dir=vNorm(toT);
+
+  const cosAlpha=Math.max(-1,Math.min(1,(l1*l1+dist*dist-l2*l2)/(2*l1*dist)));
+  const alpha=Math.acos(cosAlpha);
+
+  const hintWorld=rot(parentDelta.R,IK_CHAINS[endName].poleHint);
+  let bendNormal=vCross(dir,hintWorld);
+  if(vLen(bendNormal)<1e-4)bendNormal=vCross(dir,[1,0,0]);
+  bendNormal=vNorm(bendNormal);
+
+  const orthoHint=vNorm(vCross(bendNormal,dir));
+  const dirAB=vAdd(vScale(dir,Math.cos(alpha)),vScale(orthoHint,Math.sin(alpha)));
+  const B1=vAdd(A,vScale(dirAB,l1));
+  const dirBC=vNorm(vSub(vAdd(A,vScale(dir,dist)),B1));
+
+  const R_align=rotFromTo(vNorm(vAB0),dirAB);
+  const curBC=rot(R_align,vNorm(vBC0));
+  const projCur=vSub(curBC,vScale(dirAB,vDot(curBC,dirAB)));
+  const projDes=vSub(dirBC,vScale(dirAB,vDot(dirBC,dirAB)));
+  let R_root_world=R_align;
+  if(vLen(projCur)>1e-3&&vLen(projDes)>1e-3){
+    const R_twist=rotFromTo(vNorm(projCur),vNorm(projDes));
+    R_root_world=mulR(R_twist,R_align);
+  }
+
+  const R_root_local=mulR(invParentR,R_root_world);
+  turns[rootName]=matToEuler(R_root_local);
+
+  const curBC_after=rot(R_root_world,vNorm(vBC0));
+  const R_mid_world=rotFromTo(curBC_after,dirBC);
+  const invRootWorldR=[0,3,6,1,4,7,2,5,8].map(i=>R_root_world[i]);
+  const R_mid_local=mulR(invRootWorldR,R_mid_world);
+  turns[midName]=matToEuler(R_mid_local);
+
+  if(keepEndLevel&&skel[endName]&&J[endName]){
+    delete turns[endName];
+    const endParentDelta=getDelta(skel[endName].parent,J);
+    const invEndParentR=[0,3,6,1,4,7,2,5,8].map(i=>endParentDelta.R[i]);
+    const neutralBlend=mulR(invEndParentR,[1,0,0,0,1,0,0,0,1]);
+    const eul=matToEuler(neutralBlend);
+    turns[endName]=[eul[0]*0.65,eul[1]*0.65,eul[2]*0.65];
+  }
+}
+
+// CCD IK for Spine/Neck/Head chain
+function solveChainIK(chain,endName,targetWorld){
+  const J=joints();
+  const valid=chain.filter(n=>skel[n]&&J[n]);
+  if(!valid.length||!skel[endName]||!J[endName])return;
+
+  for(let iter=0;iter<6;iter++){
+    for(let idx=valid.length-1;idx>=0;idx--){
+      const bn=valid[idx];
+      const pDelta=getDelta(skel[bn].parent,J);
+      const curDelta=getDelta(bn,J);
+      const jointPos=apply(pDelta,J[bn]);
+      const endPos=apply(getDelta(skel[endName].parent,J),J[endName]);
+      const vToEnd=vSub(endPos,jointPos);
+      const vToTarget=vSub(targetWorld,jointPos);
+      if(vLen(vToEnd)<1e-3||vLen(vToTarget)<1e-3)continue;
+      const stepR=rotFromTo(vNorm(vToEnd),vNorm(vToTarget));
+      const invParentR=[0,3,6,1,4,7,2,5,8].map(i=>pDelta.R[i]);
+      const nextLocalR=mulR(invParentR,mulR(stepR,curDelta.R));
+      const eul=matToEuler(nextLocalR);
+      const lim=0.45;
+      turns[bn]=[
+        Math.max(-lim,Math.min(lim,eul[0])),
+        Math.max(-lim,Math.min(lim,eul[1])),
+        Math.max(-lim,Math.min(lim,eul[2]))
+      ];
+    }
+  }
+}
+
+// Hip / Center-of-Mass IK
+function solveHipIK(newHipOffset){
+  const J=joints();
+  if(!skel["NPC Pelvis [Pelv]"]||!J["NPC Pelvis [Pelv]"])return;
+  hipOffset=newHipOffset;
+  const sc=1/(view.size||120);
+  turns["NPC Pelvis [Pelv]"]=[
+    Math.max(-0.3,Math.min(0.3,-hipOffset[1]*sc*0.8)),
+    Math.max(-0.3,Math.min(0.3,-hipOffset[0]*sc*1.1)),
+    Math.max(-0.35,Math.min(0.35,hipOffset[0]*sc*0.9))
+  ];
+  if(skel["NPC Spine1 [Spn1]"]&&J["NPC Spine1 [Spn1]"]){
+    turns["NPC Spine1 [Spn1]"]=[
+      Math.max(-0.25,Math.min(0.25,hipOffset[1]*sc*0.5)),
+      Math.max(-0.25,Math.min(0.25,hipOffset[0]*sc*0.7)),
+      0
+    ];
+  }
+  enforcePinnedFeet(null);
+}
+
+function runIK(endBone,goalWorld,restEnd){
+  const cfg=IK_CHAINS[endBone];
+  if(!cfg)return;
+  capturePinnedFeet();
+  if(cfg.isHip){
+    solveHipIK(vSub(goalWorld,restEnd));
+    return;
+  }
+  applyWeightCoupling(endBone,goalWorld,restEnd);
+  if(cfg.chain){
+    solveChainIK(cfg.chain,cfg.end,goalWorld);
+  }else{
+    solveTwoBoneIK(cfg.root,cfg.mid,cfg.end,goalWorld);
+    // If dragging a foot directly, update its pinned anchor to its new destination!
+    if(endBone===FOOT_L)pinnedFootPos.L=[...goalWorld];
+    if(endBone===FOOT_R)pinnedFootPos.R=[...goalWorld];
+  }
+  // Keep any pinned feet anchored in world space when pelvis/spine shifts
+  enforcePinnedFeet(endBone);
+}
+
 // --- Direct Touch Poser & Hit-Testing ---
-let selBone="",poseAxis="xy",showAllBones=false,showPins=true,poseUndo=[];
-let posedJ={},boneOff={},pinMap=new Map(),dragTarget=null,downPos=[0,0],startRot=[0,0,0];
+let selBone="",poseMode="ik",poseAxis="xy",showAllBones=false,showPins=true,weightFollow=true,keepEndLevel=true,poseUndo=[];
+let posedJ={},boneOff={},pinMap=new Map(),dragTarget=null,downPos=[0,0],startRot=[0,0,0],ikStartWorld=[0,0,0],ikRestEnd=[0,0,0];
 
 const BONE_LABELS={
   "NPC Head [Head]":"ศีรษะ (Head)",
@@ -215,7 +603,7 @@ const BONE_LABELS={
   "NPC Spine2 [Spn2]":"อกบน (Spine2)",
   "NPC Spine1 [Spn1]":"กลางลำตัว (Spine1)",
   "NPC Spine [Spn0]":"เอว (Spine)",
-  "NPC Pelvis [Pelv]":"สะโพก (Pelvis)",
+  "NPC Pelvis [Pelv]":"สะโพก / จุดศูนย์ถ่วง (Pelvis)",
   "NPC COM [COM ]":"จุดศูนย์ถ่วง (COM)",
   "NPC L Clavicle [LClv]":"ไหปลาร้าซ้าย (L Clavicle)",
   "NPC R Clavicle [RClv]":"ไหปลาร้าขวา (R Clavicle)",
@@ -229,13 +617,17 @@ const BONE_LABELS={
   "NPC R Thigh [RThg]":"ต้นขาขวา (R Thigh)",
   "NPC L Calf [LClf]":"น่องซ้าย (L Calf)",
   "NPC R Calf [RClf]":"น่องขวา (R Calf)",
-  "NPC L Foot [Lft ]":"เท้าซ้าย (L Foot)",
-  "NPC R Foot [Rft ]":"เท้าขวา (R Foot)",
+  [FOOT_L]:"เท้าซ้าย (L Foot)",
+  [FOOT_R]:"เท้าขวา (R Foot)",
   "NPC L Toe0 [LToe]":"ปลายเท้าซ้าย (L Toe)",
   "NPC R Toe0 [RToe]":"ปลายเท้าขวา (R Toe)"
 };
-const prettyBone=n=>BONE_LABELS[n]||n.replace(/^NPC\s+/,"");
+const prettyBone=n=>{
+  if(poseMode==="ik"&&IK_CHAINS[n])return IK_CHAINS[n].label;
+  return BONE_LABELS[n]||n.replace(/^NPC\s+/,"");
+};
 const isMajorBone=n=>{
+  if(poseMode==="ik")return Boolean(IK_CHAINS[n]);
   if(n in BONE_LABELS)return true;
   if(/Twist|Finger|Weapon|Shield|Quiver|Magic|Skirt|Breast|Butt|Belly|Root/i.test(n))return false;
   return /Head|Neck|Spine|Pelvis|Clavicle|UpperArm|Forearm|Hand|Thigh|Calf|Foot|Toe/i.test(n);
@@ -246,42 +638,53 @@ function pickBoneAt(clientX,clientY){
   const rect=cv.getBoundingClientRect();
   const tx=clientX-rect.left,ty=clientY-rect.top;
 
-  let bestPin=null,bestPinDist=28;
+  // 1. Check visible pins first
+  let bestPin=null,bestPinDist=poseMode==="ik"?34:28;
   for(const [name,pos] of Object.entries(posedJ)){
     if(!skel[name])continue;
     if(!showAllBones&&!isMajorBone(name)&&name!==selBone)continue;
     const off=boneOff[name]||[0,0,0];
-    const p=projectPoint(pos.map((x,k)=>x+off[k]));
+    const p=projectPoint([pos[0]+off[0],pos[1]+off[1],pos[2]+off[2]]);
     const dist=Math.hypot(p.x-tx,p.y-ty);
     if(dist<bestPinDist){bestPinDist=dist;bestPin=name;}
   }
   if(bestPin)return bestPin;
 
+  // 2. Fallback: find closest skinned mesh vertex under finger
   let bestBone=null,bestScore=Infinity;
   for(const pt of parts){
     if(!pt.on)continue;
     const off=posOf(pt);
     for(const m of pt.meshes){
       if(!m.bones||!m.bones.length)continue;
-      const domBone=new Array(m.v.length).fill(null);
-      const domW=new Float32Array(m.v.length);
-      for(const b of m.bones){
-        if(!skel[b.name])continue;
-        b.idx.forEach((vi,j)=>{
-          if(b.w[j]>domW[vi]){domW[vi]=b.w[j];domBone[vi]=b.name;}
-        });
+      if(!m.domBone){
+        const nv=m.baseF32.length/3;
+        m.domBone=new Array(nv).fill(null);
+        const domW=new Float32Array(nv);
+        for(const b of m.bones){
+          if(!skel[b.name])continue;
+          b.idx.forEach((vi,j)=>{
+            if(b.w[j]>domW[vi]){domW[vi]=b.w[j];m.domBone[vi]=b.name;}
+          });
+        }
       }
-      const step=m.v.length>4000?2:1;
-      for(let i=0;i<m.v.length;i+=step){
-        if(!domBone[i])continue;
-        const p=projectPoint([m.v[i][0]+off[0],m.v[i][1]+off[1],m.v[i][2]+off[2]]);
+      const v=m.vF32,nv=v.length/3;
+      const step=nv>4000?2:1;
+      for(let i=0;i<nv;i+=step){
+        const bn=m.domBone[i];
+        if(!bn)continue;
+        const k=i*3;
+        const p=projectPoint([v[k]+off[0],v[k+1]+off[1],v[k+2]+off[2]]);
         const d2=(p.x-tx)**2+(p.y-ty)**2;
         if(d2<1100){
           const score=d2-p.z*0.35;
-          if(score<bestScore){bestScore=score;bestBone=domBone[i];}
+          if(score<bestScore){bestScore=score;bestBone=bn;}
         }
       }
     }
+  }
+  if(bestBone&&poseMode==="ik"&&BONE_TO_IK[bestBone]){
+    return BONE_TO_IK[bestBone];
   }
   return bestBone;
 }
@@ -293,6 +696,35 @@ function selectBone(name){
   showRot();
   syncPoserUI();
   draw();
+}
+
+// requestAnimationFrame coalescing so high-Hz touch events stay buttery smooth
+let rafPending=false,pendingPoseRoot=undefined,pendingSliderSync=false,pendingIK=null;
+function scheduleFrame(poseRoot,syncSliders,ikTask){
+  if(ikTask)pendingIK=ikTask;
+  if(poseRoot!==undefined){
+    pendingPoseRoot=(pendingPoseRoot===null||poseRoot===null)?null:poseRoot;
+  }
+  if(syncSliders)pendingSliderSync=true;
+  if(rafPending)return;
+  rafPending=true;
+  requestAnimationFrame(()=>{
+    rafPending=false;
+    if(pendingIK){
+      runIK(pendingIK.bone,pendingIK.goal,pendingIK.rest);
+      pendingIK=null;
+    }
+    if(pendingPoseRoot!==undefined){
+      pose(pendingPoseRoot);
+      pendingPoseRoot=undefined;
+    }
+    if(pendingSliderSync){
+      showRot();
+      syncPoserUI();
+      pendingSliderSync=false;
+    }
+    draw();
+  });
 }
 
 const touch=new Map();
@@ -307,10 +739,16 @@ cv.onpointerdown=e=>{
     const hit=pickBoneAt(e.clientX,e.clientY);
     if(hit){
       dragTarget="bone";
-      poseUndo.push(JSON.stringify(turns));
+      poseUndo.push(JSON.stringify({turns,hipOffset,pinFoot,pinnedFootPos}));
       if(poseUndo.length>30)poseUndo.shift();
       selectBone(hit);
       startRot=[...(turns[hit]||[0,0,0])];
+      if(poseMode==="ik"&&IK_CHAINS[hit]){
+        const J=joints();
+        ikStartWorld=[...(posedJ[hit]||J[hit]||[0,0,0])];
+        ikRestEnd=[...(J[hit]||[0,0,0])];
+        capturePinnedFeet();
+      }
     }else{
       dragTarget="camera";
     }
@@ -330,21 +768,35 @@ cv.onpointermove=e=>{
     const dist=t=>Math.hypot(t.clientX-other.clientX,t.clientY-other.clientY);
     const ratio=dist(e)/(dist(old)||1);
     zoom*=ratio;pan=pan.map(x=>x*ratio);
+    touch.set(e.pointerId,e);
+    scheduleFrame();
   }else if(mode===3&&dragTarget==="bone"&&selBone){
     const dx=e.clientX-downPos[0],dy=e.clientY-downPos[1];
-    const r=turns[selBone]||(turns[selBone]=[0,0,0]);
-    const spd=0.012;
-    if(poseAxis==="xy"){
-      r[0]=Math.max(-Math.PI,Math.min(Math.PI,startRot[0]+dy*spd));
-      r[2]=Math.max(-Math.PI,Math.min(Math.PI,startRot[2]+dx*spd));
+    if(poseMode==="ik"&&IK_CHAINS[selBone]){
+      const wDelta=screenDeltaToWorld(dx,dy);
+      const goal=vAdd(ikStartWorld,wDelta);
+      touch.set(e.pointerId,e);
+      const hasPinned=pinFoot.L||pinFoot.R;
+      const rootUpdate=(weightFollow||IK_CHAINS[selBone].isHip||hasPinned)?null:(IK_CHAINS[selBone].root||IK_CHAINS[selBone].chain?.[0]||null);
+      scheduleFrame(rootUpdate,true,{bone:selBone,goal,rest:ikRestEnd});
     }else{
-      const idx={x:0,y:1,z:2}[poseAxis];
-      r[idx]=Math.max(-Math.PI,Math.min(Math.PI,startRot[idx]+(dx-dy)*spd));
+      const r=turns[selBone]||(turns[selBone]=[0,0,0]);
+      const spd=0.012;
+      if(poseAxis==="xy"){
+        r[0]=Math.max(-Math.PI,Math.min(Math.PI,startRot[0]+dy*spd));
+        r[2]=Math.max(-Math.PI,Math.min(Math.PI,startRot[2]+dx*spd));
+      }else{
+        const idx={x:0,y:1,z:2}[poseAxis];
+        r[idx]=Math.max(-Math.PI,Math.min(Math.PI,startRot[idx]+(dx-dy)*spd));
+      }
+      touch.set(e.pointerId,e);
+      scheduleFrame(selBone,true);
     }
-    pose();showRot();syncPoserUI();
   }else if(mode===2){
     pan[0]+=(e.clientX-old.clientX)*2/cv.clientWidth;
     pan[1]-=(e.clientY-old.clientY)*2/cv.clientHeight;
+    touch.set(e.pointerId,e);
+    scheduleFrame();
   }else if(mode===1){
     if(picked().length){
       const asp=cv.clientWidth/cv.clientHeight,sc=1.8*zoom/view.size;
@@ -355,11 +807,14 @@ cv.onpointermove=e=>{
       drag=drag.map((v,k)=>v+right[k]*X+up[k]*Y);
       for(const pt of picked())pt.off=pt.start.map((v,k)=>v+(snap?Math.round(drag[k]/snap)*snap:drag[k]));
     }
+    touch.set(e.pointerId,e);
+    scheduleFrame();
   }else{
     yaw+=(e.clientX-old.clientX)*.01;
     pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-old.clientY)*.01));
+    touch.set(e.pointerId,e);
+    scheduleFrame();
   }
-  touch.set(e.pointerId,e);draw();
 };
 
 // selection, snap, pivot
@@ -369,8 +824,15 @@ const bar=document.querySelector(".toolbar");
 const snapBtn=button("Snap: ปิด",()=>{snap={0:0.5,0.5:1,1:5,5:0}[snap];snapBtn.textContent="Snap: "+(snap||"ปิด");});
 bar.append(snapBtn,button("แกนกลาง = ชิ้นที่ติ๊ก",()=>{
   const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
-  for(const pt of picked())for(const m of pt.meshes)for(const v of m.v)
-    for(let k=0;k<3;k++){const x=v[k]+posOf(pt)[k];lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}
+  for(const pt of picked()){
+    const off=posOf(pt);
+    for(const m of pt.meshes){
+      const v=m.vF32;
+      for(let i=0;i<v.length;i+=3){
+        for(let k=0;k<3;k++){const x=v[i+k]+off[k];if(x<lo[k])lo[k]=x;if(x>hi[k])hi[k]=x;}
+      }
+    }
+  }
   if(lo[0]<=hi[0]){view.c=lo.map((x,k)=>(x+hi[k])/2);pan=[0,0];}
 }));
 const dot=document.createElement("div");
@@ -393,22 +855,31 @@ function renderJointPins(){
     let elPin=pinMap.get(name);
     if(!elPin){
       elPin=document.createElement("div");
-      elPin.style.cssText="position:absolute;transform:translate(-50%,-50%);border-radius:50%;transition:width .1s,height .1s";
+      elPin.style.cssText="position:absolute;transform:translate(-50%,-50%);border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:9px;font-weight:bold;color:#0f172a";
       pinLayer.append(elPin);
       pinMap.set(name,elPin);
     }
     const off=boneOff[name]||[0,0,0];
-    const p=projectPoint(pos.map((x,k)=>x+off[k]));
+    const p=projectPoint([pos[0]+off[0],pos[1]+off[1],pos[2]+off[2]]);
     const isSel=name===selBone;
+    const ikCfg=poseMode==="ik"?IK_CHAINS[name]:null;
+    const isFootPinned=(name===FOOT_L&&pinFoot.L)||(name===FOOT_R&&pinFoot.R);
     const isEdited=!!turns[name]&&turns[name].some(v=>Math.abs(v)>0.005);
-    const sz=isSel?18:isEdited?12:10;
+    const sz=ikCfg?(isSel?22:isFootPinned?18:15):(isSel?18:isEdited?12:10);
     elPin.style.left=p.x+"px";
     elPin.style.top=p.y+"px";
     elPin.style.width=sz+"px";
     elPin.style.height=sz+"px";
-    elPin.style.background=isSel?"rgba(0,229,255,0.85)":isEdited?"rgba(255,196,0,0.8)":"rgba(255,255,255,0.45)";
-    elPin.style.border=isSel?"2px solid #fff":"1.5px solid #11151c";
-    elPin.style.boxShadow=isSel?"0 0 10px #00e5ff":"none";
+    elPin.textContent=ikCfg&&isFootPinned?"⚓":"";
+    if(ikCfg){
+      elPin.style.background=isSel?"rgba(255,255,255,0.95)":ikCfg.pinColor;
+      elPin.style.border=isFootPinned?"2.5px solid #fef08a":(isSel?`3px solid ${ikCfg.pinColor}`:"2px solid #0f172a");
+      elPin.style.boxShadow=isFootPinned?"0 0 8px #facc15":(isSel?`0 0 12px ${ikCfg.pinColor}`:"0 1px 4px rgba(0,0,0,0.6)");
+    }else{
+      elPin.style.background=isSel?"rgba(0,229,255,0.85)":isEdited?"rgba(255,196,0,0.8)":"rgba(255,255,255,0.45)";
+      elPin.style.border=isSel?"2px solid #fff":"1.5px solid #11151c";
+      elPin.style.boxShadow=isSel?"0 0 10px #00e5ff":"none";
+    }
     elPin.style.zIndex=isSel?"10":"1";
   }
   for(const [name,elPin] of pinMap.entries()){
@@ -423,7 +894,11 @@ function euler([x,y,z]){
     R[j*4]=R[k*4]=c;R[j*3+k]=-s;R[k*3+j]=s;return{R,t:[0,0,0],s:1};};
   return mul(turn(2,z),mul(turn(1,y),turn(0,x))).R;
 }
+
+let cachedJ=null;
+function invalidateJoints(){cachedJ=null;}
 function joints(){
+  if(cachedJ)return cachedJ;
   const J={};boneOff={};
   for(const pt of parts)for(const m of pt.meshes){
     if(!m.bones.length)continue;
@@ -433,42 +908,107 @@ function joints(){
       boneOff[b.name]=pt.off;
     }
   }
-  return J;
+  return cachedJ=J;
 }
-function pose(){
+
+function getDelta(n,J,done){
+  if(!n||!skel[n])return I;
+  if(done&&done[n])return done[n];
+  let d=getDelta(skel[n].parent,J,done);
+  if(n==="NPC Pelvis [Pelv]"&&(hipOffset[0]||hipOffset[1]||hipOffset[2])){
+    d=mul(d,{R:[1,0,0,0,1,0,0,0,1],t:hipOffset,s:1});
+  }
+  if(turns[n]&&J[n]){
+    const R=euler(turns[n]),r=rot(R,J[n]);
+    d=mul(d,{R,t:J[n].map((x,k)=>x-r[k]),s:1});
+  }
+  if(done)done[n]=d;
+  return d;
+}
+
+function isDescendantOf(name,rootBone){
+  let cur=name;
+  while(cur&&skel[cur]){
+    if(cur===rootBone)return true;
+    cur=skel[cur].parent;
+  }
+  return false;
+}
+
+// High-speed scalar TypedArray skinning
+function pose(changedBone){
   if(!skel)return;
   const J=joints(),done={};
-  const delta=n=>{
-    if(!n||!skel[n])return I;
-    if(done[n])return done[n];
-    let d=delta(skel[n].parent);
-    if(turns[n]&&J[n]){
-      const R=euler(turns[n]),r=rot(R,J[n]);
-      d=mul(d,{R,t:J[n].map((x,k)=>x-r[k]),s:1});
-    }
-    return done[n]=d;
-  };
+  const delta=n=>getDelta(n,J,done);
+
   posedJ={};
   for(const n of Object.keys(J))if(skel[n])posedJ[n]=apply(delta(skel[n].parent),J[n]);
 
-  for(const pt of parts)for(const m of pt.meshes){
-    if(!m.bones.length)continue;
-    const sum=m.base.map(()=>[0,0,0,0]),at=m.base.map(v=>v.map((x,k)=>x+pt.auto[k]));
-    for(const b of m.bones){
-      const d=delta(b.name);
-      b.idx.forEach((i,j)=>{const q=apply(d,at[i]),w=b.w[j],a=sum[i];for(let k=0;k<3;k++)a[k]+=q[k]*w;a[3]+=w;});
+  let affected=null;
+  if(changedBone){
+    affected=new Set();
+    for(const n of Object.keys(skel))if(isDescendantOf(n,changedBone))affected.add(n);
+  }
+
+  for(const pt of parts){
+    const ax=pt.auto[0],ay=pt.auto[1],az=pt.auto[2];
+    for(const m of pt.meshes){
+      if(!m.bones.length)continue;
+      if(affected){
+        let hit=false;
+        for(const b of m.bones)if(affected.has(b.name)){hit=true;break;}
+        if(!hit)continue;
+      }
+      const nv=m.baseF32.length/3;
+      if(!m.sumF32)m.sumF32=new Float32Array(nv*4);
+      const sum=m.sumF32,base=m.baseF32,out=m.vF32;
+      sum.fill(0);
+
+      for(const b of m.bones){
+        const d=delta(b.name);
+        const R=d.R,t=d.t,s=d.s;
+        const r0=R[0]*s,r1=R[1]*s,r2=R[2]*s;
+        const r3=R[3]*s,r4=R[4]*s,r5=R[5]*s;
+        const r6=R[6]*s,r7=R[7]*s,r8=R[8]*s;
+        const tx=t[0],ty=t[1],tz=t[2];
+        const idx=b.idx,wArr=b.w;
+        for(let j=0,len=idx.length;j<len;j++){
+          const vi=idx[j],w=wArr[j];
+          const k=vi*3,sk=vi*4;
+          const vx=base[k]+ax,vy=base[k+1]+ay,vz=base[k+2]+az;
+          sum[sk]  +=(r0*vx+r1*vy+r2*vz+tx)*w;
+          sum[sk+1]+=(r3*vx+r4*vy+r5*vz+ty)*w;
+          sum[sk+2]+=(r6*vx+r7*vy+r8*vz+tz)*w;
+          sum[sk+3]+=w;
+        }
+      }
+      for(let i=0;i<nv;i++){
+        const k=i*3,sk=i*4,w=sum[sk+3];
+        if(w>0){
+          const invW=1/w;
+          out[k]  =sum[sk]*invW-ax;
+          out[k+1]=sum[sk+1]*invW-ay;
+          out[k+2]=sum[sk+2]*invW-az;
+        }else{
+          out[k]=base[k];out[k+1]=base[k+1];out[k+2]=base[k+2];
+        }
+      }
+      fill(m);
     }
-    m.v=sum.map((a,i)=>a[3]?[0,1,2].map(k=>a[k]/a[3]-pt.auto[k]):m.base[i]);
-    fill(m);
   }
 }
+
 function listBones(){
   if(!skel)return;
+  invalidateJoints();
   const names=Object.keys(joints()).filter(n=>skel[n]).sort(),old=selBone||boneSel.value;
   boneSel.textContent="";
-  for(const n of names)boneSel.add(new Option(prettyBone(n),n));
+  for(const n of names)boneSel.add(new Option(BONE_LABELS[n]||n.replace(/^NPC\s+/,""),n));
   if(names.includes(old)){boneSel.value=old;selBone=old;}
-  else if(names.length){selBone=names[0];boneSel.value=selBone;}
+  else if(names.length){
+    const def=names.includes("NPC R Hand [RHnd]")?"NPC R Hand [RHnd]":names[0];
+    selBone=def;boneSel.value=def;
+  }
   syncPoserUI();
 }
 
@@ -484,6 +1024,63 @@ hudAngles.style.cssText="font-size:11px;color:#9cabc0;font-weight:normal";
 const hudName=document.createElement("span");
 hudTitle.append(hudName,hudAngles);
 
+// Row 1: IK vs FK mode + Natural Weight Distribution toggles
+const hudRowMode=document.createElement("div");
+hudRowMode.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px";
+
+const ikModeBtn=document.createElement("button");
+ikModeBtn.textContent="ระบบ: ลากจุด IK";
+ikModeBtn.style.cssText="padding:7px 10px;font-size:12px;flex:1;font-weight:bold";
+ikModeBtn.onclick=()=>{
+  poseMode="ik";
+  if(selBone&&!IK_CHAINS[selBone]&&BONE_TO_IK[selBone])selBone=BONE_TO_IK[selBone];
+  syncPoserUI();draw();
+};
+
+const fkModeBtn=document.createElement("button");
+fkModeBtn.textContent="ระบบ: ดัดทีละข้อ (FK)";
+fkModeBtn.style.cssText="padding:7px 10px;font-size:12px;flex:1";
+fkModeBtn.onclick=()=>{poseMode="fk";syncPoserUI();draw();};
+
+const weightBtn=document.createElement("button");
+weightBtn.style.cssText="padding:7px 10px;font-size:12px;flex:1";
+weightBtn.onclick=()=>{weightFollow=!weightFollow;syncPoserUI();};
+
+hudRowMode.append(ikModeBtn,fkModeBtn,weightBtn);
+
+// Row 2: Pin Foot buttons (L Foot / R Foot) when in IK mode
+const hudRowFootPin=document.createElement("div");
+hudRowFootPin.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px";
+
+const pinLeftFootBtn=document.createElement("button");
+pinLeftFootBtn.style.cssText="padding:7px 10px;font-size:12px;flex:1";
+pinLeftFootBtn.onclick=()=>{
+  pinFoot.L=!pinFoot.L;
+  if(pinFoot.L){
+    const J=joints();
+    pinnedFootPos.L=[...(posedJ[FOOT_L]||J[FOOT_L]||[0,0,0])];
+  }else{
+    pinnedFootPos.L=null;
+  }
+  syncPoserUI();draw();
+};
+
+const pinRightFootBtn=document.createElement("button");
+pinRightFootBtn.style.cssText="padding:7px 10px;font-size:12px;flex:1";
+pinRightFootBtn.onclick=()=>{
+  pinFoot.R=!pinFoot.R;
+  if(pinFoot.R){
+    const J=joints();
+    pinnedFootPos.R=[...(posedJ[FOOT_R]||J[FOOT_R]||[0,0,0])];
+  }else{
+    pinnedFootPos.R=null;
+  }
+  syncPoserUI();draw();
+};
+
+hudRowFootPin.append(pinLeftFootBtn,pinRightFootBtn);
+
+// Row 3: FK axis buttons (shown when in FK mode)
 const hudRow1=document.createElement("div");
 hudRow1.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px";
 const axisBtns=[["xy","ลากอิสระ (XY)"],["x","แกน X"],["y","แกน Y"],["z","แกน Z"]].map(([ax,txt])=>{
@@ -495,6 +1092,7 @@ const axisBtns=[["xy","ลากอิสระ (XY)"],["x","แกน X"],["y",
   return[ax,b];
 });
 
+// Row 4: Pins, Filter, Undo, Reset
 const hudRow2=document.createElement("div");
 hudRow2.style.cssText="display:flex;gap:6px;flex-wrap:wrap";
 const pinToggleBtn=document.createElement("button");
@@ -510,40 +1108,76 @@ undoBtn.textContent="ย้อนกลับ";
 undoBtn.style.cssText="padding:7px 10px;font-size:12px;background:#475569";
 undoBtn.onclick=()=>{
   if(!poseUndo.length)return;
-  turns=JSON.parse(poseUndo.pop());
+  const st=JSON.parse(poseUndo.pop());
+  turns=st.turns||st;
+  hipOffset=st.hipOffset||[0,0,0];
+  if(st.pinFoot)pinFoot=st.pinFoot;
+  if(st.pinnedFootPos)pinnedFootPos=st.pinnedFootPos;
   pose();showRot();syncPoserUI();draw();
 };
 
 const resetOneBtn=document.createElement("button");
-resetOneBtn.textContent="คืนข้อนี้";
+resetOneBtn.textContent="คืนส่วนนี้";
 resetOneBtn.style.cssText="padding:7px 10px;font-size:12px;background:#854d0e";
 resetOneBtn.onclick=()=>{
   if(!selBone)return;
-  poseUndo.push(JSON.stringify(turns));
-  delete turns[selBone];
-  pose();showRot();syncPoserUI();draw();
+  poseUndo.push(JSON.stringify({turns,hipOffset,pinFoot,pinnedFootPos}));
+  const cfg=IK_CHAINS[selBone];
+  if(poseMode==="ik"&&cfg){
+    if(cfg.isHip){hipOffset=[0,0,0];delete turns["NPC Pelvis [Pelv]"];delete turns["NPC Spine1 [Spn1]"];}
+    else if(cfg.chain){for(const b of cfg.chain)delete turns[b];}
+    else{
+      delete turns[cfg.root];delete turns[cfg.mid];delete turns[cfg.end];
+      if(selBone===FOOT_L)pinnedFootPos.L=null;
+      if(selBone===FOOT_R)pinnedFootPos.R=null;
+    }
+  }else{
+    delete turns[selBone];
+  }
+  pose();
+  if(selBone===FOOT_L&&pinFoot.L)pinnedFootPos.L=[...(posedJ[FOOT_L]||[0,0,0])];
+  if(selBone===FOOT_R&&pinFoot.R)pinnedFootPos.R=[...(posedJ[FOOT_R]||[0,0,0])];
+  showRot();syncPoserUI();draw();
 };
 
 const resetAllBtn=document.createElement("button");
 resetAllBtn.textContent="คืนทั้งตัว";
 resetAllBtn.style.cssText="padding:7px 10px;font-size:12px;background:#991b1b";
 resetAllBtn.onclick=()=>{
-  poseUndo.push(JSON.stringify(turns));
-  turns={};
-  pose();showRot();syncPoserUI();draw();
+  poseUndo.push(JSON.stringify({turns,hipOffset,pinFoot,pinnedFootPos}));
+  turns={};hipOffset=[0,0,0];pinnedFootPos={L:null,R:null};
+  pose();
+  capturePinnedFeet();
+  showRot();syncPoserUI();draw();
 };
 
 hudRow2.append(pinToggleBtn,filterToggleBtn,undoBtn,resetOneBtn,resetAllBtn);
-poserHud.append(hudTitle,hudRow1,hudRow2);
+poserHud.append(hudTitle,hudRowMode,hudRowFootPin,hudRow1,hudRow2);
 cv.parentElement.after(poserHud);
 
 function syncPoserUI(){
   if(!skel)return;
-  hudName.textContent=selBone?"🦴 "+prettyBone(selBone):"👆 จิ้มที่ส่วนของตัวละครเพื่อปรับท่า";
+  hudName.textContent=selBone?"🦴 "+prettyBone(selBone):"👆 จิ้มที่มือ เท้า หัว หรือสะโพกเพื่อดึงท่า";
   const r=turns[selBone]||[0,0,0];
-  hudAngles.textContent=`X:${Math.round(r[0]*180/Math.PI)}° Y:${Math.round(r[1]*180/Math.PI)}° Z:${Math.round(r[2]*180/Math.PI)}°`;
+  hudAngles.textContent=poseMode==="ik"
+    ?"ลากจุดสีบนตัวละครได้เลย"
+    :`X:${Math.round(r[0]*180/Math.PI)}° Y:${Math.round(r[1]*180/Math.PI)}° Z:${Math.round(r[2]*180/Math.PI)}°`;
+  ikModeBtn.style.background=poseMode==="ik"?"#059669":"#315d88";
+  fkModeBtn.style.background=poseMode==="fk"?"#0284c7":"#315d88";
+  weightBtn.textContent="ถ่ายน้ำหนัก: "+(weightFollow?"เปิด":"ปิด");
+  weightBtn.style.background=weightFollow?"#0d9488":"#475569";
+  weightBtn.style.display=poseMode==="ik"?"inline-block":"none";
+
+  hudRowFootPin.style.display=poseMode==="ik"?"flex":"none";
+  pinLeftFootBtn.textContent=(pinFoot.L?"⚓ ล็อกเท้าซ้าย: เปิด":"🔓 ล็อกเท้าซ้าย: ปิด");
+  pinLeftFootBtn.style.background=pinFoot.L?"#15803d":"#475569";
+  pinRightFootBtn.textContent=(pinFoot.R?"⚓ ล็อกเท้าขวา: เปิด":"🔓 ล็อกเท้าขวา: ปิด");
+  pinRightFootBtn.style.background=pinFoot.R?"#15803d":"#475569";
+
+  hudRow1.style.display=poseMode==="fk"?"flex":"none";
   for(const[ax,b]of axisBtns)b.style.background=poseAxis===ax?"#0284c7":"#315d88";
-  pinToggleBtn.textContent="จุดข้อต่อ: "+(showPins?"เปิด":"ปิด");
+  pinToggleBtn.textContent="จุดควบคุม: "+(showPins?"เปิด":"ปิด");
+  filterToggleBtn.style.display=poseMode==="fk"?"inline-block":"none";
   filterToggleBtn.textContent=showAllBones?"แสดง: ทุกข้อ":"แสดง: ข้อหลัก";
 }
 
@@ -558,7 +1192,7 @@ const sliders=["X","Y","Z"].map((axis,i)=>{
     selBone=boneSel.value;
     const r=turns[selBone]||(turns[selBone]=[0,0,0]);
     r[i]=s.value*Math.PI/180;
-    pose();syncPoserUI();draw();
+    scheduleFrame(selBone,true);
   };
   l.style.display="block";l.append(axis+" ",s);return{l,s};
 });
@@ -573,10 +1207,10 @@ skelInput.onchange=async()=>{
   try{
     const nodes=parseNIF(await file.arrayBuffer()).nodes;
     if(!nodes.some(n=>n.name.startsWith("NPC ")))throw Error("ไฟล์นี้ไม่ใช่ skeleton ของ Skyrim");
-    skel=Object.fromEntries(nodes.map(n=>[n.name,n]));turns={};poseUndo=[];
+    skel=Object.fromEntries(nodes.map(n=>[n.name,n]));turns={};hipOffset=[0,0,0];pinnedFootPos={L:null,R:null};poseUndo=[];
     poserHud.hidden=false;panel.hidden=false;
     mode=3; // Switch directly to Poser mode
-    pose();align();fit();refresh();
+    invalidateJoints();pose();capturePinnedFeet();align();fit();refresh();
   }catch(e){el("info").textContent=file.name+": "+e.message;}
   skelInput.value="";
 };
@@ -590,7 +1224,7 @@ lightPanel.innerHTML="<h3>แสง</h3>";
 const lightSliders=[["h","ซ้าย-ขวา",-180,180],["v","สูง-ต่ำ",-90,90],["power","ความสว่าง",0,150],["amb","แสงรอบข้าง",0,100],["warm","โทนเย็น-อุ่น",-30,30]].map(([key,text,min,max])=>{
   const l=document.createElement("label"),x=document.createElement("input");
   x.type="range";x.min=min;x.max=max;x.value=light[key];x.style.width="100%";
-  x.oninput=()=>{light[key]=+x.value;draw();};
+  x.oninput=()=>{light[key]=+x.value;scheduleFrame();};
   l.style.display="block";l.append(text,x);lightPanel.append(l);return[key,x];
 });
 lightPanel.append(button("คืนค่าแสง",()=>{light={...LIGHT};for(const[k,x]of lightSliders)x.value=light[k];}));
