@@ -44,7 +44,8 @@ function parseNIF(buf){
       arr(u32(),i32).forEach(c=>parent[c]=i);
     }else if(/^(BSLOD|BSSegmented)?(Ni|BS)?Tri(Shape|Strips)$/.test(ty)){
       const o=av(),data=i32(),skin=i32();
-      shapes.push({i,o,data,skin});
+      const nm=u32();p+=nm*8+5;
+      shapes.push({i,o,data,skin,shader:i32()});
     }
   }
   const world=i=>{
@@ -53,6 +54,14 @@ function parseNIF(buf){
     return m;
   };
 
+  const material=i=>{ // diffuse texture path and UV transform
+    if(i<0||type(i)!=="BSLightingShaderProperty")return{path:"",o:[0,0],s:[1,1]};
+    seek(i);p+=8;const ne=u32();p+=ne*4+12;
+    const o=[f(),f()],s=[f(),f()],set=i32();
+    let path="";
+    if(set>=0){seek(set);if(u32()>0)path=str(u32());}
+    return{path,o,s};
+  };
   const out=[];
   for(const sh of shapes){
     if(sh.o.flags&1||sh.data<0)continue; // hidden
@@ -63,7 +72,8 @@ function parseNIF(buf){
     if(u8())p+=nv*12*(vf&0x1000?3:1);
     p+=16;
     if(u8())p+=nv*16;
-    p+=(vf&1)*nv*8+6;
+    const uvs=vf&1?arr(nv,()=>[f(),f()]):null;
+    p+=6;
     const nt=u16(),tri=[];
     if(type(sh.data)==="NiTriStripsData"){
       const len=arr(u16(),u16);
@@ -84,7 +94,8 @@ function parseNIF(buf){
       seek(sd);xform();const n=u32();u8();
       if(n&&bones.length)m=mul(world(bones[0]),xform());
     }
-    if(v.length&&tri.length)out.push({v:v.map(x=>apply(m,x)),tri});
+    const mt=material(sh.shader);
+    if(v.length&&tri.length)out.push({v:v.map(x=>apply(m,x)),tri,path:mt.path,uv:uvs&&uvs.map(t=>[t[0]*mt.s[0]+mt.o[0],t[1]*mt.s[1]+mt.o[1]])});
   }
   if(!out.length)throw Error("ไม่พบ mesh ในไฟล์นี้");
   return out;
