@@ -100,3 +100,39 @@ function parseNIF(buf){
   if(!out.length)throw Error("ไม่พบ mesh ในไฟล์นี้");
   return out;
 }
+
+// open-edge vertices: where one body part joins another
+function seamPoints(meshes){
+  const out=new Map();
+  for(const m of meshes){
+    const key=m.v.map(p=>p.map(x=>x.toFixed(2)).join()),count=new Map();
+    for(let i=0;i<m.tri.length;i+=3)for(let j=0;j<3;j++){
+      const a=m.tri[i+j],b=m.tri[i+(j+1)%3];
+      const k=key[a]<key[b]?key[a]+"|"+key[b]:key[b]+"|"+key[a];
+      const e=count.get(k)||{n:0,a,b};e.n++;count.set(k,e);
+    }
+    for(const e of count.values())if(e.n===1)for(const i of [e.a,e.b])out.set(key[i],m.v[i]);
+  }
+  return [...out.values()];
+}
+// translation that makes the most body seam points touch the other parts
+function seamOffset(body,others){
+  const grid=new Set(),cell=p=>p.map(x=>Math.round(x*5));
+  for(const q of others){
+    const c=cell(q);
+    for(let x=-1;x<2;x++)for(let y=-1;y<2;y++)for(let z=-1;z<2;z++)
+      grid.add([c[0]+x,c[1]+y,c[2]+z].join());
+  }
+  const score=o=>body.reduce((n,p)=>n+grid.has(cell(p.map((x,k)=>x+o[k])).join()),0);
+  let best=[0,0,0],top=score(best);
+  const tried=new Set(),step=Math.max(1,Math.floor(body.length/150));
+  for(let i=0;i<body.length;i+=step)for(const q of others){
+    const o=q.map((x,k)=>x-body[i][k]);
+    if(Math.hypot(...o)>8)continue;
+    const id=cell(o).join();
+    if(tried.has(id))continue;tried.add(id);
+    const s=score(o);
+    if(s>top){top=s;best=o;}
+  }
+  return top>=8?best:[0,0,0];
+}
