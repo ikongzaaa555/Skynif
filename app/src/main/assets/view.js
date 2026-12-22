@@ -241,13 +241,11 @@ const isMajorBone=n=>{
   return /Head|Neck|Spine|Pelvis|Clavicle|UpperArm|Forearm|Hand|Thigh|Calf|Foot|Toe/i.test(n);
 };
 
-// Hit-test either a visible joint pin OR the closest mesh vertex's dominant bone
 function pickBoneAt(clientX,clientY){
   if(!skel)return null;
   const rect=cv.getBoundingClientRect();
   const tx=clientX-rect.left,ty=clientY-rect.top;
 
-  // 1. Check joint pins first (within 28px)
   let bestPin=null,bestPinDist=28;
   for(const [name,pos] of Object.entries(posedJ)){
     if(!skel[name])continue;
@@ -259,14 +257,12 @@ function pickBoneAt(clientX,clientY){
   }
   if(bestPin)return bestPin;
 
-  // 2. Fallback: find closest skinned mesh vertex under finger & get its main bone
   let bestBone=null,bestScore=Infinity;
   for(const pt of parts){
     if(!pt.on)continue;
     const off=posOf(pt);
     for(const m of pt.meshes){
       if(!m.bones||!m.bones.length)continue;
-      // Map each vertex index to its highest-weight bone
       const domBone=new Array(m.v.length).fill(null);
       const domW=new Float32Array(m.v.length);
       for(const b of m.bones){
@@ -280,8 +276,7 @@ function pickBoneAt(clientX,clientY){
         if(!domBone[i])continue;
         const p=projectPoint([m.v[i][0]+off[0],m.v[i][1]+off[1],m.v[i][2]+off[2]]);
         const d2=(p.x-tx)**2+(p.y-ty)**2;
-        if(d2<1100){ // ~33px tap radius
-          // Favor closer-to-camera vertices when tapping overlapping parts
+        if(d2<1100){
           const score=d2-p.z*0.35;
           if(score<bestScore){bestScore=score;bestBone=domBone[i];}
         }
@@ -461,85 +456,6 @@ function pose(){
     const sum=m.base.map(()=>[0,0,0,0]),at=m.base.map(v=>v.map((x,k)=>x+pt.auto[k]));
     for(const b of m.bones){
       const d=delta(b.name);
-      b.idx.forave);};
-cv.onpointermove=e=>{
-  const old=touch.get(e.pointerId);if(!old)return;
-  const other=[...touch.values()].find(t=>t.pointerId!==e.pointerId);
-  if(other){
-    const dist=t=>Math.hypot(t.clientX-other.clientX,t.clientY-other.clientY);
-    const ratio=dist(e)/(dist(old)||1);
-    zoom*=ratio;pan=pan.map(x=>x*ratio);
-  }else if(mode===2){
-    pan[0]+=(e.clientX-old.clientX)*2/cv.clientWidth;
-    pan[1]-=(e.clientY-old.clientY)*2/cv.clientHeight;
-  }else if(mode===1){
-    if(picked().length){
-      const asp=cv.clientWidth/cv.clientHeight,sc=1.8*zoom/view.size;
-      const X=(e.clientX-old.clientX)*2/cv.clientWidth/(sc/Math.max(asp,1));
-      const Y=-(e.clientY-old.clientY)*2/cv.clientHeight/(sc*Math.min(asp,1));
-      const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),g=Math.sin(pitch);
-      const right=[-a,b,0],up=[g*b,g*a,c];
-      drag=drag.map((v,k)=>v+right[k]*X+up[k]*Y);
-      for(const pt of picked())pt.off=pt.start.map((v,k)=>v+(snap?Math.round(drag[k]/snap)*snap:drag[k]));
-    }
-  }else{
-    yaw+=(e.clientX-old.clientX)*.01;
-    pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-old.clientY)*.01));
-  }
-  touch.set(e.pointerId,e);draw();
-};
-
-// selection, snap, pivot
-let drag=[0,0,0],snap=0,skel=null,turns={};
-function picked(){const t=parts.filter(p=>p.pick);return (t.length?t:sel?[sel]:[]).filter(p=>!p.lock);}
-const bar=document.querySelector(".toolbar");
-const snapBtn=button("Snap: ปิด",()=>{snap={0:0.5,0.5:1,1:5,5:0}[snap];snapBtn.textContent="Snap: "+(snap||"ปิด");});
-bar.append(snapBtn,button("แกนกลาง = ชิ้นที่ติ๊ก",()=>{
-  const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9];
-  for(const pt of picked())for(const m of pt.meshes)for(const v of m.v)
-    for(let k=0;k<3;k++){const x=v[k]+posOf(pt)[k];lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}
-  if(lo[0]<=hi[0]){view.c=lo.map((x,k)=>(x+hi[k])/2);pan=[0,0];}
-}));
-const dot=document.createElement("div");
-dot.style.cssText="position:absolute;width:12px;height:12px;margin:-6px;border:2px solid #fd5;border-radius:50%;pointer-events:none";
-cv.parentElement.style.position="relative";cv.parentElement.append(dot);
-
-// skeleton and posing
-const inv=m=>{const R=[0,3,6,1,4,7,2,5,8].map(i=>m.R[i]);return{R,t:rot(R,m.t).map(x=>-x/m.s),s:1/m.s};};
-function euler([x,y,z]){
-  const turn=(i,a)=>{const R=[1,0,0,0,1,0,0,0,1],j=(i+1)%3,k=(i+2)%3,c=Math.cos(a),s=Math.sin(a);
-    R[j*4]=R[k*4]=c;R[j*3+k]=-s;R[k*3+j]=s;return{R,t:[0,0,0],s:1};};
-  return mul(turn(2,z),mul(turn(1,y),turn(0,x))).R;
-}
-// The model's own bind pose stays as the rest pose; the skeleton only supplies
-// the parent/child chain, so loading it never moves or deforms anything.
-function joints(){
-  const J={};
-  for(const pt of parts)for(const m of pt.meshes){
-    if(!m.bones.length)continue;
-    const toModel=mul(m.bones[0].world,m.bones[0].x);
-    for(const b of m.bones)if(!J[b.name])J[b.name]=apply(toModel,inv(b.x).t).map((x,k)=>x+pt.auto[k]);
-  }
-  return J;
-}
-function pose(){
-  if(!skel)return;
-  const J=joints(),done={};
-  const delta=n=>{
-    if(!n||!skel[n])return I;
-    if(done[n])return done[n];
-    let d=delta(skel[n].parent);
-    if(turns[n]&&J[n]){
-      const R=euler(turns[n]),r=rot(R,J[n]);
-      d=mul(d,{R,t:J[n].map((x,k)=>x-r[k]),s:1});
-    }
-    return done[n]=d;
-  };
-  for(const pt of parts)for(const m of pt.meshes){
-    if(!m.bones.length)continue;
-    const sum=m.base.map(()=>[0,0,0,0]),at=m.base.map(v=>v.map((x,k)=>x+pt.auto[k]));
-    for(const b of m.bones){
-      const d=delta(b.name);
       b.idx.forEach((i,j)=>{const q=apply(d,at[i]),w=b.w[j],a=sum[i];for(let k=0;k<3;k++)a[k]+=q[k]*w;a[3]+=w;});
     }
     m.v=sum.map((a,i)=>a[3]?[0,1,2].map(k=>a[k]/a[3]-pt.auto[k]):m.base[i]);
@@ -548,23 +464,108 @@ function pose(){
 }
 function listBones(){
   if(!skel)return;
-  const names=Object.keys(joints()).filter(n=>skel[n]).sort(),old=boneSel.value;
+  const names=Object.keys(joints()).filter(n=>skel[n]).sort(),old=selBone||boneSel.value;
   boneSel.textContent="";
-  for(const n of names)boneSel.add(new Option(n));
-  if(names.includes(old))boneSel.value=old;
+  for(const n of names)boneSel.add(new Option(prettyBone(n),n));
+  if(names.includes(old)){boneSel.value=old;selBone=old;}
+  else if(names.length){selBone=names[0];boneSel.value=selBone;}
+  syncPoserUI();
 }
+
+// Floating Poser Quick-Control Bar right under the viewer
+const poserHud=document.createElement("div");
+poserHud.className="panel";
+poserHud.hidden=true;
+poserHud.style.cssText="margin:8px 10px;padding:10px 12px;border:1px solid #3c5475;background:#1a2433";
+const hudTitle=document.createElement("div");
+hudTitle.style.cssText="font-size:13px;font-weight:bold;color:#67e8f9;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center";
+const hudAngles=document.createElement("span");
+hudAngles.style.cssText="font-size:11px;color:#9cabc0;font-weight:normal";
+const hudName=document.createElement("span");
+hudTitle.append(hudName,hudAngles);
+
+const hudRow1=document.createElement("div");
+hudRow1.style.cssText="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px";
+const axisBtns=[["xy","ลากอิสระ (XY)"],["x","แกน X"],["y","แกน Y"],["z","แกน Z"]].map(([ax,txt])=>{
+  const b=document.createElement("button");
+  b.textContent=txt;
+  b.style.cssText="padding:7px 10px;font-size:12px;flex:1";
+  b.onclick=()=>{poseAxis=ax;syncPoserUI();};
+  hudRow1.append(b);
+  return[ax,b];
+});
+
+const hudRow2=document.createElement("div");
+hudRow2.style.cssText="display:flex;gap:6px;flex-wrap:wrap";
+const pinToggleBtn=document.createElement("button");
+pinToggleBtn.style.cssText="padding:7px 10px;font-size:12px";
+pinToggleBtn.onclick=()=>{showPins=!showPins;syncPoserUI();draw();};
+
+const filterToggleBtn=document.createElement("button");
+filterToggleBtn.style.cssText="padding:7px 10px;font-size:12px";
+filterToggleBtn.onclick=()=>{showAllBones=!showAllBones;syncPoserUI();draw();};
+
+const undoBtn=document.createElement("button");
+undoBtn.textContent="ย้อนกลับ";
+undoBtn.style.cssText="padding:7px 10px;font-size:12px;background:#475569";
+undoBtn.onclick=()=>{
+  if(!poseUndo.length)return;
+  turns=JSON.parse(poseUndo.pop());
+  pose();showRot();syncPoserUI();draw();
+};
+
+const resetOneBtn=document.createElement("button");
+resetOneBtn.textContent="คืนข้อนี้";
+resetOneBtn.style.cssText="padding:7px 10px;font-size:12px;background:#854d0e";
+resetOneBtn.onclick=()=>{
+  if(!selBone)return;
+  poseUndo.push(JSON.stringify(turns));
+  delete turns[selBone];
+  pose();showRot();syncPoserUI();draw();
+};
+
+const resetAllBtn=document.createElement("button");
+resetAllBtn.textContent="คืนทั้งตัว";
+resetAllBtn.style.cssText="padding:7px 10px;font-size:12px;background:#991b1b";
+resetAllBtn.onclick=()=>{
+  poseUndo.push(JSON.stringify(turns));
+  turns={};
+  pose();showRot();syncPoserUI();draw();
+};
+
+hudRow2.append(pinToggleBtn,filterToggleBtn,undoBtn,resetOneBtn,resetAllBtn);
+poserHud.append(hudTitle,hudRow1,hudRow2);
+cv.parentElement.after(poserHud);
+
+function syncPoserUI(){
+  if(!skel)return;
+  hudName.textContent=selBone?"🦴 "+prettyBone(selBone):"👆 จิ้มที่ส่วนของตัวละครเพื่อปรับท่า";
+  const r=turns[selBone]||[0,0,0];
+  hudAngles.textContent=`X:${Math.round(r[0]*180/Math.PI)}° Y:${Math.round(r[1]*180/Math.PI)}° Z:${Math.round(r[2]*180/Math.PI)}°`;
+  for(const[ax,b]of axisBtns)b.style.background=poseAxis===ax?"#0284c7":"#315d88";
+  pinToggleBtn.textContent="จุดข้อต่อ: "+(showPins?"เปิด":"ปิด");
+  filterToggleBtn.textContent=showAllBones?"แสดง: ทุกข้อ":"แสดง: ข้อหลัก";
+}
+
+// Fine-tune Slider Panel
 const panel=document.createElement("div");panel.className="panel";panel.hidden=true;
-cv.parentElement.after(panel);
-const boneSel=document.createElement("select");boneSel.style.width="100%";
+poserHud.after(panel);
+const boneSel=document.createElement("select");boneSel.style.width="100%";boneSel.style.padding="8px";boneSel.style.marginBottom="8px";
 const sliders=["X","Y","Z"].map((axis,i)=>{
   const l=document.createElement("label"),s=document.createElement("input");
   s.type="range";s.min=-180;s.max=180;s.value=0;s.style.width="90%";
-  s.oninput=()=>{const r=turns[boneSel.value]||(turns[boneSel.value]=[0,0,0]);r[i]=s.value*Math.PI/180;pose();draw();};
+  s.oninput=()=>{
+    selBone=boneSel.value;
+    const r=turns[selBone]||(turns[selBone]=[0,0,0]);
+    r[i]=s.value*Math.PI/180;
+    pose();syncPoserUI();draw();
+  };
   l.style.display="block";l.append(axis+" ",s);return{l,s};
 });
-const showRot=()=>sliders.forEach((x,i)=>x.s.value=((turns[boneSel.value]||[])[i]||0)*180/Math.PI);
-boneSel.onchange=showRot;
-panel.append(boneSel,...sliders.map(x=>x.l),button("คืนท่าเดิม",()=>{turns={};showRot();pose();}));
+const showRot=()=>sliders.forEach((x,i)=>x.s.value=((turns[selBone||boneSel.value]||[])[i]||0)*180/Math.PI);
+boneSel.onchange=()=>{selBone=boneSel.value;showRot();syncPoserUI();draw();};
+panel.append(boneSel,...sliders.map(x=>x.l));
+
 const skelInput=document.createElement("input");
 skelInput.type="file";skelInput.accept=".nif";skelInput.hidden=true;document.body.append(skelInput);
 skelInput.onchange=async()=>{
@@ -572,14 +573,16 @@ skelInput.onchange=async()=>{
   try{
     const nodes=parseNIF(await file.arrayBuffer()).nodes;
     if(!nodes.some(n=>n.name.startsWith("NPC ")))throw Error("ไฟล์นี้ไม่ใช่ skeleton ของ Skyrim");
-    skel=Object.fromEntries(nodes.map(n=>[n.name,n]));turns={};
-    panel.hidden=false;pose();align();fit();refresh();
+    skel=Object.fromEntries(nodes.map(n=>[n.name,n]));turns={};poseUndo=[];
+    poserHud.hidden=false;panel.hidden=false;
+    mode=3; // Switch directly to Poser mode
+    pose();align();fit();refresh();
   }catch(e){el("info").textContent=file.name+": "+e.message;}
   skelInput.value="";
 };
 bar.append(button("ใส่ Skeleton",()=>skelInput.click()));
 
-// lighting (the light follows the camera)
+// lighting
 const LIGHT={h:20,v:25,power:70,amb:35,warm:0};
 let light={...LIGHT};
 const lightPanel=document.createElement("div");lightPanel.className="panel";
@@ -591,9 +594,9 @@ const lightSliders=[["h","ซ้าย-ขวา",-180,180],["v","สูง-ต�
   l.style.display="block";l.append(text,x);lightPanel.append(l);return[key,x];
 });
 lightPanel.append(button("คืนค่าแสง",()=>{light={...LIGHT};for(const[k,x]of lightSliders)x.value=light[k];}));
-cv.parentElement.after(lightPanel);
+panel.after(lightPanel);
 
-// automatic textures from the chosen texture folder
+// automatic textures
 let autoOn=true,autoCache={};
 try{autoOn=localStorage.getItem("autoTex")!=="0";}catch(e){}
 const autoBtn=button("",()=>{
