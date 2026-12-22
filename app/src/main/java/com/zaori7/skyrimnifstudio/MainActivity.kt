@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.content.Intent
 import android.webkit.*
 import android.net.Uri
+import android.provider.DocumentsContract
 
 class MainActivity : Activity() {
 
@@ -22,6 +23,19 @@ class MainActivity : Activity() {
         webView.settings.allowFileAccess = true
         webView.settings.allowContentAccess = true
 
+        webView.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun setFolder(kind: String) {
+                if (kind != "mesh" && kind != "texture") return
+                runOnUiThread {
+                    startActivityForResult(
+                        Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
+                        if (kind == "mesh") 101 else 102
+                    )
+                }
+            }
+        }, "Android")
+
         webView.webChromeClient = object : WebChromeClient() {
             override fun onShowFileChooser(
                 view: WebView?,
@@ -37,6 +51,19 @@ class MainActivity : Activity() {
                     putExtra(
                         Intent.EXTRA_ALLOW_MULTIPLE,
                         params?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    )
+                }
+
+                val isTexture = params?.acceptTypes?.any { it.contains("dds") } == true
+                val key = if (isTexture) "texture" else "mesh"
+                val saved = getPreferences(MODE_PRIVATE).getString(key, null)
+                if (saved != null && android.os.Build.VERSION.SDK_INT >= 26) {
+                    val tree = Uri.parse(saved)
+                    intent.putExtra(
+                        DocumentsContract.EXTRA_INITIAL_URI,
+                        DocumentsContract.buildDocumentUriUsingTree(
+                            tree, DocumentsContract.getTreeDocumentId(tree)
+                        )
                     )
                 }
 
@@ -57,6 +84,17 @@ class MainActivity : Activity() {
         data: Intent?
     ) {
         super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode == 101 || requestCode == 102) {
+            val tree = data?.data
+            if (resultCode == RESULT_OK && tree != null) {
+                contentResolver.takePersistableUriPermission(
+                    tree, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+                val key = if (requestCode == 101) "mesh" else "texture"
+                getPreferences(MODE_PRIVATE).edit().putString(key, tree.toString()).apply()
+            }
+        }
 
         if (requestCode == 100) {
             val clip = data?.clipData
