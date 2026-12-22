@@ -1,4 +1,3 @@
-
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -99,6 +98,30 @@ button {
 #gl{width:100%;height:100%;touch-action:none}
 .part{display:flex;gap:6px;align-items:center;margin:6px 0;font-size:13px}
 .part span{flex:1;word-break:break-all}.part button{padding:8px 11px}
+
+/* Fullscreen mode */
+body.fs-mode header,
+body.fs-mode .toolbar,
+body.fs-mode .panel,
+body.fs-mode #list,
+body.fs-mode #info {
+  display: none !important;
+}
+body.fs-mode #viewer {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  z-index: 9999;
+  background: radial-gradient(circle, #293647, #11151c 75%);
+}
+body.fs-mode #gl {
+  width: 100%;
+  height: 100%;
+}
 </style>
 </head>
 
