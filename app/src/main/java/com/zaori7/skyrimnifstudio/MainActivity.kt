@@ -34,6 +34,10 @@ class MainActivity : Activity() {
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
+                    putExtra(
+                        Intent.EXTRA_ALLOW_MULTIPLE,
+                        params?.mode == FileChooserParams.MODE_OPEN_MULTIPLE
+                    )
                 }
 
                 startActivityForResult(intent, 100)
@@ -55,12 +59,11 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
 
         if (requestCode == 100) {
-            val result = if (
-                resultCode == RESULT_OK && data?.data != null
-            ) {
-                arrayOf(data.data!!)
-            } else {
-                null
+            val clip = data?.clipData
+            val result: Array<Uri>? = when {
+                resultCode != RESULT_OK -> null
+                clip != null -> Array(clip.itemCount) { clip.getItemAt(it).uri }
+                else -> data?.data?.let { arrayOf(it) }
             }
 
             fileCallback?.onReceiveValue(result)
