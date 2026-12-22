@@ -122,6 +122,26 @@ body.fs-mode #gl {
   width: 100%;
   height: 100%;
 }
+/* ปุ่มออกเต็มจอ ลอยมุมขวาบน (แสดงเฉพาะตอน fs-mode) */
+#fsExitBtn {
+  display: none;
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 10000;
+  background: rgba(49, 93, 136, 0.9);
+  border: 1px solid #5a8fc0;
+  color: #fff;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: bold;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+  cursor: pointer;
+}
+body.fs-mode #fsExitBtn {
+  display: block;
+}
 </style>
 </head>
 

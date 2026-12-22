@@ -1240,6 +1240,23 @@ const fsBtn=button("เต็มจอ",()=>{
   },50);
 });
 bar.append(fsBtn);
+
+// ===== ปุ่มออกเต็มจอ (ลอยมุมขวาบน แสดงเฉพาะตอน fs-mode) =====
+const fsExitBtn=document.createElement("button");
+fsExitBtn.id="fsExitBtn";
+fsExitBtn.textContent="✕ ออกเต็มจอ";
+fsExitBtn.onclick=()=>{
+  isFullscreen=false;
+  document.body.classList.remove("fs-mode");
+  fsBtn.textContent="เต็มจอ";
+  setTimeout(()=>{
+    cv.width=Math.round(cv.clientWidth*devicePixelRatio);
+    cv.height=Math.round(cv.clientHeight*devicePixelRatio);
+    lastW=cv.width;lastH=cv.height;
+    scheduleFrame();
+  },50);
+};
+document.body.append(fsExitBtn);
 async function autoTex(){
   if(!autoOn||typeof Android==="undefined")return;
   let missing=0;
