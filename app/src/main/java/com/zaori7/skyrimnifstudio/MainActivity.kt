@@ -7,7 +7,7 @@ import android.webkit.*
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.util.Base64
-
+import android.view.View
 class MainActivity : Activity() {
 
     private lateinit var webView: WebView
@@ -96,10 +96,20 @@ class MainActivity : Activity() {
             }
         }
 
-        setContentView(webView)
+            setContentView(webView)
 
-        webView.loadUrl("file:///android_asset/index.html")
-    }
+    webView.loadUrl("file:///android_asset/index.html")
+
+    // ===== ซ่อน status bar & รองรับ fullscreen =====
+    window.decorView.systemUiVisibility = (
+        android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+        or android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        or android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        or android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+        or android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
+        or android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+    )
+}
 
     @Deprecated("Legacy file chooser callback")
     override fun onActivityResult(
