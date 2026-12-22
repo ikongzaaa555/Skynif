@@ -21,7 +21,7 @@ function upload(mesh){ // unindexed, smooth normals
   const data=new Float32Array(t.flatMap(i=>[...mesh.v[i],...nr[i],...(mesh.uv?mesh.uv[i]:[0,0])]));
   const vb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vb);
   gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
-  return{vb,count:t.length,v:mesh.v,uv:!!mesh.uv,file:(mesh.path||"").split(/[\\\/]/).pop()};
+  return{vb,count:t.length,v:mesh.v,tri:t,uv:!!mesh.uv,file:(mesh.path||"").split(/[\\\/]/).pop()};
 }
 
 async function addFiles(input){
