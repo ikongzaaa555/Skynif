@@ -1216,6 +1216,37 @@ const autoBtn=button("",()=>{
 });
 const label=()=>autoBtn.textContent="Texture อัตโนมัติ: "+(autoOn?"เปิด":"ปิด");
 label();bar.append(autoBtn);
+
+// ===== ปุ่มซ่อนจุดกลางจอ =====
+let showDot=true;
+const dotBtn=button("จุดกลาง: เปิด",()=>{
+  showDot=!showDot;
+  dot.style.display=showDot?"block":"none";
+  dotBtn.textContent="จุดกลาง: "+(showDot?"เปิด":"ปิด");
+});
+bar.append(dotBtn);
+
+// ===== ปุ่มเต็มจอ =====
+let isFullscreen=false;
+const fsBtn=button("เต็มจอ",()=>{
+  if(!isFullscreen){
+    const el=document.documentElement;
+    (el.requestFullscreen||el.webkitRequestFullscreen||el.msRequestFullscreen)?.call(el);
+  }else{
+    (document.exitFullscreen||document.webkitExitFullscreen||document.msExitFullscreen)?.call(document);
+  }
+});
+bar.append(fsBtn);
+document.addEventListener("fullscreenchange",()=>{
+  isFullscreen=!!document.fullscreenElement;
+  fsBtn.textContent=isFullscreen?"ออกเต็มจอ":"เต็มจอ";
+  setTimeout(()=>scheduleFrame(),80); // resize canvas หลัง fullscreen เปลี่ยน
+});
+document.addEventListener("webkitfullscreenchange",()=>{
+  isFullscreen=!!document.webkitFullscreenElement;
+  fsBtn.textContent=isFullscreen?"ออกเต็มจอ":"เต็มจอ";
+  setTimeout(()=>scheduleFrame(),80);
+});
 async function autoTex(){
   if(!autoOn||typeof Android==="undefined")return;
   let missing=0;
