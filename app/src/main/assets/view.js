@@ -713,6 +713,7 @@ function scheduleFrame(poseRoot,syncSliders,ikTask){
 }
 
 const touch=new Map();
+let multi=false; // true from the second finger until every finger is lifted
 cv.onpointerdown=e=>{
   drag=[0,0,0];
   for(const pt of parts)pt.start=pt.off;
@@ -720,7 +721,8 @@ cv.onpointerdown=e=>{
   touch.set(e.pointerId,e);
   downPos=[e.clientX,e.clientY];
 
-  if(touch.size===1&&mode===3&&skel){
+  if(touch.size>1){multi=true;dragTarget=null;}
+  else if(!isFullscreen&&mode===3&&skel){
     const hit=pickBoneAt(e.clientX,e.clientY);
     if(hit){
       dragTarget="bone";
@@ -745,6 +747,7 @@ cv.onpointerup=cv.onpointercancel=e=>{
   touch.delete(e.pointerId);
   if(mode===1)picked().forEach(save);
   dragTarget=null;
+  if(!touch.size)multi=false;
 };
 cv.onpointermove=e=>{
   const old=touch.get(e.pointerId);if(!old)return;
@@ -753,6 +756,16 @@ cv.onpointermove=e=>{
     const dist=t=>Math.hypot(t.clientX-other.clientX,t.clientY-other.clientY);
     const ratio=dist(e)/(dist(old)||1);
     zoom*=ratio;pan=pan.map(x=>x*ratio);
+    // the midpoint of the two fingers moves by half of this finger's movement
+    pan[0]+=(e.clientX-old.clientX)/cv.clientWidth;
+    pan[1]-=(e.clientY-old.clientY)/cv.clientHeight;
+    touch.set(e.pointerId,e);
+    scheduleFrame();
+  }else if(multi){
+    touch.set(e.pointerId,e); // one finger left after a two-finger gesture: ignore
+  }else if(isFullscreen){
+    yaw+=(e.clientX-old.clientX)*.01;
+    pitch=Math.max(-1.5,Math.min(1.5,pitch+(e.clientY-old.clientY)*.01));
     touch.set(e.pointerId,e);
     scheduleFrame();
   }else if(mode===3&&dragTarget==="bone"&&selBone){
@@ -1244,7 +1257,15 @@ bar.append(fsBtn);
 // ===== ปุ่มออกเต็มจอ (ลอยมุมขวาบน แสดงเฉพาะตอน fs-mode) =====
 const fsExitBtn=document.createElement("button");
 fsExitBtn.id="fsExitBtn";
-fsExitBtn.textContent="✕ ออกเต็มจอ";
+fsExitBtn.textContent="✕";
+fsExitBtn.setAttribute("aria-label","ออกเต็มจอ");
+for(const[k,v]of Object.entries({left:"8px",right:"auto",top:"calc(env(safe-area-inset-top, 0px) + 8px)",bottom:"auto",width:"32px",height:"32px",padding:"0","font-size":"15px","border-radius":"16px",background:"rgba(15,23,42,0.6)"}))
+  fsExitBtn.style.setProperty(k,v,"important");
+// view-only: hide the joint pins and centre dot while full screen
+const fsStyle=document.createElement("style");
+fsStyle.textContent="body.fs-mode .fs-hide{display:none!important}";
+document.body.append(fsStyle);
+dot.classList.add("fs-hide");pinLayer.classList.add("fs-hide");
 fsExitBtn.onclick=()=>{
   isFullscreen=false;
   document.body.classList.remove("fs-mode");
