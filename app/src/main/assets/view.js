@@ -1257,26 +1257,39 @@ fsExitBtn.onclick=()=>{
   },50);
 };
 document.body.append(fsExitBtn);
+let autoBusy=false,autoAgain=false;
 async function autoTex(){
   if(!autoOn||typeof Android==="undefined")return;
-  let missing=0;
-  for(const pt of parts)for(const m of pt.meshes){
-    if(m.tex||!m.path)continue;
-    try{
-      const key=m.path.toLowerCase();
-      if(!(key in autoCache)){
-        const data=Android.readTexture(m.path);
-        if(!data){autoCache[key]=null;missing++;continue;}
-        const base=(m.path.split(/[\\\/]/).pop()||"tex.dds");
-        autoCache[key]=await loadTexture({
-          name:base,
-          arrayBuffer:async()=>Uint8Array.from(atob(data),c=>c.charCodeAt(0)).buffer
-        });
+  if(autoBusy){autoAgain=true;return;}
+  autoBusy=true;
+  const missing=new Set(),failed=new Set();
+  try{
+    do{
+      autoAgain=false;
+      for(const pt of [...parts])for(const m of pt.meshes){
+        if(!autoOn||m.tex||!m.path)continue;
+        const key=m.path.replace(/\\/g,"/").toLowerCase();
+        try{
+          if(!autoCache[key]){
+            el("info").textContent="กำลังโหลด texture: "+m.file;
+            await new Promise(r=>setTimeout(r,30)); // let the message show
+            const data=Android.readTexture(m.path);
+            if(!data){missing.add(m.file);continue;}
+            autoCache[key]=await loadTexture({name:m.file,
+              arrayBuffer:async()=>Uint8Array.from(atob(data),c=>c.charCodeAt(0)).buffer});
+          }
+          if(autoOn&&!m.tex){m.tex=autoCache[key];m.fromAuto=true;}
+        }catch(e){failed.add(m.file+" ("+e.message+")");}
       }
-      if(autoCache[key]&&autoOn){m.tex=autoCache[key];m.fromAuto=true;}
-      else missing++;
-    }catch(e){missing++;}
-  }
+    }while(autoAgain);
+  }finally{autoBusy=false;}
   refresh();
-  if(missing)el("info").textContent+=" · หา texture ไม่พบ "+missing+" รายการ";
+  if(missing.size)el("info").textContent+=" · ไม่พบ: "+[...missing].join(", ");
+  if(failed.size)el("info").textContent+=" · เปิดไม่ได้: "+[...failed].join(", ");
+}
+// called by the app after a new texture folder is chosen
+function autoReload(){
+  autoCache={};
+  for(const pt of parts)for(const m of pt.meshes)if(m.fromAuto){m.tex=null;m.fromAuto=false;}
+  refresh();autoTex();
 }
