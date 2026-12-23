@@ -36,27 +36,14 @@ class MainActivity : Activity() {
             }
 
             @JavascriptInterface
-            fun readTexture(path: String): String? {
-                return try {
-                    val saved = getPreferences(MODE_PRIVATE).getString("texture", null) ?: return null
-                    val treeUri = Uri.parse(saved)
-                    val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
-                    val norm = path.replace("\\", "/").trimStart('/')
-                    val candidates = listOf(
-                        norm,
-                        norm.substringAfter("textures/", norm),
-                        "textures/" + norm.substringAfterLast('/')
-                    ).distinct()
-                    for (rel in candidates) {
-                        val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, "$treeDocId/$rel")
-                        try {
-                            contentResolver.openInputStream(docUri)?.use { input ->
-                                return Base64.encodeToString(input.readBytes(), Base64.NO_WRAP)
-                            }
-                        } catch (_: Exception) {}
+            fun readTexture(path: String): String? = try {
+                findTexture(path)?.let { uri ->
+                    contentResolver.openInputStream(uri)?.use {
+                        Base64.encodeToString(it.readBytes(), Base64.NO_WRAP)
                     }
-                    null
-                } catch (e: Exception) { null }
+                }
+            } catch (e: Exception) {
+                null
             }
         }, "Android")
 
@@ -111,6 +98,47 @@ class MainActivity : Activity() {
     )
 }
 
+    // file name -> (path inside the chosen folder, uri); built once per folder
+    @Volatile private var textureIndex: Map<String, List<Pair<String, Uri>>>? = null
+
+    private fun buildIndex(): Map<String, List<Pair<String, Uri>>> {
+        val index = HashMap<String, MutableList<Pair<String, Uri>>>()
+        val saved = getPreferences(MODE_PRIVATE).getString("texture", null) ?: return index
+        val tree = Uri.parse(saved)
+        val queue = ArrayDeque<Pair<String, String>>()
+        queue.add(DocumentsContract.getTreeDocumentId(tree) to "")
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        while (queue.isNotEmpty()) {
+            val (id, dir) = queue.removeFirst()
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
+            contentResolver.query(children, columns, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(1)?.lowercase() ?: continue
+                    if (c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        queue.add(c.getString(0) to "$dir$name/")
+                    } else if (name.endsWith(".dds")) {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                        index.getOrPut(name) { mutableListOf() }.add("$dir$name" to uri)
+                    }
+                }
+            }
+        }
+        return index
+    }
+
+    // among files with the same name, prefer the one whose folders match the NIF path
+    private fun findTexture(path: String): Uri? {
+        val wanted = path.replace('\\', '/').lowercase().split('/').reversed()
+        val index = textureIndex ?: buildIndex().also { textureIndex = it }
+        return index[wanted.first()]?.maxByOrNull { (found, _) ->
+            found.split('/').reversed().zip(wanted).takeWhile { it.first == it.second }.size
+        }?.second
+    }
+
     @Deprecated("Legacy file chooser callback")
     override fun onActivityResult(
         requestCode: Int,
@@ -127,6 +155,10 @@ class MainActivity : Activity() {
                 )
                 val key = if (requestCode == 101) "mesh" else "texture"
                 getPreferences(MODE_PRIVATE).edit().putString(key, tree.toString()).apply()
+                if (key == "texture") {
+                    textureIndex = null
+                    webView.evaluateJavascript("autoReload()", null)
+                }
             }
         }
 
