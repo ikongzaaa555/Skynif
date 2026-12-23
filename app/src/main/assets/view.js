@@ -1259,7 +1259,7 @@ const fsExitBtn=document.createElement("button");
 fsExitBtn.id="fsExitBtn";
 fsExitBtn.textContent="✕";
 fsExitBtn.setAttribute("aria-label","ออกเต็มจอ");
-for(const[k,v]of Object.entries({left:"8px",right:"auto",top:"calc(env(safe-area-inset-top, 0px) + 8px)",bottom:"auto",width:"32px",height:"32px",padding:"0","font-size":"15px","border-radius":"16px",background:"rgba(15,23,42,0.6)"}))
+for(const[k,v]of Object.entries({left:"8px",right:"auto",top:"calc(env(safe-area-inset-top, 0px) + 8px)",bottom:"auto",width:"32px",height:"32px",padding:"0","font-size":"15px","border-radius":"0",background:"transparent",border:"none",outline:"none","box-shadow":"none","font-size":"20px"}))
   fsExitBtn.style.setProperty(k,v,"important");
 // view-only: hide the joint pins and centre dot while full screen
 const fsStyle=document.createElement("style");
