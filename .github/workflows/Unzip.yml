@@ -1,0 +1,27 @@
+name: Unzip skynif.zip
+
+on:
+  workflow_dispatch: # กดสั่งรันเองได้จากแท็บ Actions
+
+permissions:
+  contents: write # ให้สิทธิ์แก้ไขและบันทึกไฟล์กลับลง repo
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip file
+        run: |
+          unzip -o skynif.zip
+          rm skynif.zip # ลบไฟล์ .zip ทิ้งหลังจากแตกไฟล์เสร็จ (ถ้าไม่อยากลบ ให้ลบบรรทัดนี้ออก)
+
+      - name: Commit and push extracted files
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@https://github.com"
+          git add .
+          git commit -m "Unzip skynif.zip"
+          git push
