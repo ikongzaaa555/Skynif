@@ -36,6 +36,20 @@ class MainActivity : Activity() {
             }
 
             @JavascriptInterface
+            fun saveFile(name: String, data: String) {
+                runOnUiThread {
+                    pendingSave = Base64.decode(data, Base64.DEFAULT)
+                    startActivityForResult(
+                        Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("application/octet-stream")
+                            .putExtra(Intent.EXTRA_TITLE, name),
+                        103
+                    )
+                }
+            }
+
+            @JavascriptInterface
             fun readTexture(path: String): String? = try {
                 findTexture(path)?.let { uri ->
                     contentResolver.openInputStream(uri)?.use {
@@ -139,6 +153,8 @@ class MainActivity : Activity() {
         }?.second
     }
 
+    private var pendingSave: ByteArray? = null
+
     @Deprecated("Legacy file chooser callback")
     override fun onActivityResult(
         requestCode: Int,
@@ -146,6 +162,23 @@ class MainActivity : Activity() {
         data: Intent?
     ) {
         super.onActivityResult(requestCode, resultCode, data)
+
+        if (requestCode == 103) {
+            val target = data?.data
+            val bytes = pendingSave
+            pendingSave = null
+            if (resultCode == RESULT_OK && target != null && bytes != null) {
+                val ok = try {
+                    contentResolver.openOutputStream(target, "wt")?.use { it.write(bytes) } != null
+                } catch (e: Exception) {
+                    false
+                }
+                android.widget.Toast.makeText(
+                    this, if (ok) "บันทึกไฟล์แล้ว" else "บันทึกไฟล์ไม่สำเร็จ",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
 
         if (requestCode == 101 || requestCode == 102) {
             val tree = data?.data
