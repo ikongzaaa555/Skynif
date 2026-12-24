@@ -67,7 +67,7 @@ async function addFiles(input){
     try{
       const meshes=parseNIF(await file.arrayBuffer()).map(upload);
       if(!meshes.length)throw Error("ไม่พบ mesh (ถ้าเป็น skeleton ให้กดปุ่ม ใส่ Skeleton)");
-      parts.push({name:file.name,meshes,on:true,...saved(file.name),col:COLORS[nextColor++%COLORS.length]});
+      parts.push({name:file.name,src:file,meshes,on:true,...saved(file.name),col:COLORS[nextColor++%COLORS.length]});
     }catch(e){errors.push(file.name+": "+e.message);}
   }
   input.value="";applyCache();align();invalidateJoints();pose();fit();refresh();
@@ -1314,3 +1314,388 @@ function autoReload(){
   for(const pt of parts)for(const m of pt.meshes)if(m.fromAuto){m.tex=null;m.fromAuto=false;}
   refresh();autoTex();
 }
+
+// ===== body sliders: weight _0/_1, BSD shape sliders, presets, NIF export =====
+let weight=0,shape={},defs={},setXml=null,setFiles={};
+const setSel=document.createElement("select");
+const morphPanel=document.createElement("div");morphPanel.className="panel";lightPanel.after(morphPanel);
+function prep(m){
+  if(m.base0)return;
+  m.base0=m.baseF32.slice();
+  m.R=m.bones.length?mul(m.bones[0].world,m.bones[0].x):I;
+  m.morphs={};
+}
+function rawDelta(m,i){
+  const d=[0,0,0];
+  if(m.d1)for(let k=0;k<3;k++)d[k]+=m.d1[i*3+k]*weight/100;
+  for(const n in m.morphs){
+    const v=m.morphs[n].get(i),s=amount(n)/100;
+    if(v&&s)for(let k=0;k<3;k++)d[k]+=v[k]*s;
+  }
+  return d;
+}
+function value(n){
+  const d=defs[n];
+  return shape[n]??(d?d.small+(d.big-d.small)*weight/100:0);
+}
+const amount=n=>defs[n]?.invert?100-value(n):value(n);
+function pickSet(){
+  const x=document.createElement("input");x.type="file";x.multiple=true;x.accept=".xml,.osp,.bsd";x.hidden=true;document.body.append(x);
+  x.onchange=async()=>{
+    try{
+      for(const f of x.files){
+        if(/\.(xml|osp)$/i.test(f.name))setXml=new DOMParser().parseFromString(await f.text(),"text/xml");
+        else setFiles[f.name.toLowerCase()]=f;
+      }
+      if(!setXml)throw Error("เลือกไฟล์ .xml หรือ .osp ด้วย");
+      setSel.textContent="";
+      [...setXml.querySelectorAll("SliderSet")].forEach((e,i)=>setSel.add(new Option(e.getAttribute("name"),i)));
+      await applySet();
+    }catch(e){note(e.message);}
+    x.remove();
+  };
+  x.click();
+}
+async function applySet(){
+  const set=setXml.querySelectorAll("SliderSet")[setSel.value||0];
+  const pt=sel;if(!pt)throw Error("แตะเลือกชิ้นส่วนก่อน");
+  const m=pt.meshes.reduce((a,b)=>b.raw.length>a.raw.length?b:a);
+  const base=set.querySelector("BaseShapeName"),target=base&&(base.getAttribute("target")||base.textContent.trim());
+  const found=[],missing=[],bad=[];
+  for(const sl of set.querySelectorAll("Slider")){
+    if(sl.getAttribute("zap")==="true"||sl.getAttribute("uv")==="true")continue;
+    for(const df of sl.querySelectorAll("datafile,Data")){
+      if(target&&df.getAttribute("target")!==target)continue;
+      const fileName=df.textContent.trim().split(/[\\/]/).pop(),file=setFiles[fileName.toLowerCase()];
+      if(!file){missing.push(fileName);continue;}
+      const diff=await readBSD(file);
+      let top=0;for(const i of diff.keys())top=Math.max(top,i);
+      if(top>=m.raw.length){bad.push(fileName);continue;}
+      found.push([sl,diff]);
+    }
+  }
+  if(bad.length>found.length)throw Error("SliderSet นี้ไม่ตรงกับ mesh ที่เลือก (ต้องใช้ nif ต้นแบบของชุด เช่น CalienteBody.nif)");
+  if(!found.length)throw Error("ไม่พบไฟล์ .bsd ของชุดนี้ ให้เลือกพร้อมกับ .xml");
+  prep(m);m.morphs={};shape={};defs={};m.d1=null;
+  for(const[sl,diff]of found){
+    const n=sl.getAttribute("name"),num=k=>+sl.getAttribute(k)||0;
+    m.morphs[n]=diff;shape[n]=null;
+    defs[n]={small:num("small"),big:num("big"),invert:sl.getAttribute("invert")==="true"};
+  }
+  renderMorphs();applyMorphs();
+  note("โหลด "+found.length+" sliders"+(missing.length?" · ไม่พบไฟล์: "+missing.join(", "):"")+(bad.length?" · ข้ามไฟล์ที่ข้อมูลไม่ตรง: "+bad.join(", "):""));
+}
+setSel.onchange=()=>applySet().catch(e=>note(e.message));
+function applyMorphs(){
+  for(const pt of parts)for(const m of pt.meshes){
+    if(!m.base0)continue;
+    for(let i=0;i<m.raw.length;i++){
+      const d=rot(m.R.R,rawDelta(m,i));
+      for(let k=0;k<3;k++)m.baseF32[i*3+k]=m.base0[i*3+k]+d[k]*m.R.s;
+    }
+    m.vF32.set(m.baseF32);fill(m);
+  }
+  pose();draw();
+}
+const note=t=>el("info").textContent=t;
+function pickFiles(accept,fn){
+  const x=document.createElement("input");x.type="file";x.multiple=true;x.accept=accept;x.hidden=true;document.body.append(x);
+  x.onchange=async()=>{for(const f of [...x.files]){try{await fn(f);}catch(e){note(f.name+": "+e.message);}}x.remove();renderMorphs();applyMorphs();};
+  x.click();
+}
+async function addHighWeight(file){
+  const want=file.name.toLowerCase().replace(/_1\.nif$/,"_0.nif");
+  const pt=parts.find(p=>p.name.toLowerCase()===want);
+  if(!pt)throw Error("ต้องเพิ่มไฟล์ "+want+" ก่อน");
+  const high=parseNIF(await file.arrayBuffer());
+  if(high.length!==pt.meshes.length||high.some((h,i)=>h.raw.length!==pt.meshes[i].raw.length))throw Error("จำนวน vertex ไม่ตรงกับไฟล์ _0");
+  pt.meshes.forEach((m,i)=>{
+    prep(m);m.d1=new Float32Array(m.raw.length*3);
+    m.raw.forEach((v,j)=>{for(let k=0;k<3;k++)m.d1[j*3+k]=high[i].raw[j][k]-v[k];});
+  });
+}
+async function readBSD(file){
+  const d=new DataView(await file.arrayBuffer()),n=d.getUint32(0,true);
+  if(d.byteLength!==4+n*16)throw Error(file.name+" ไม่ใช่ .bsd ที่รองรับ");
+  const diff=new Map();
+  for(let p=4;p<d.byteLength;p+=16)diff.set(d.getUint32(p,true),[4,8,12].map(o=>d.getFloat32(p+o,true)));
+  return diff;
+}
+async function addBSD(file){
+  const pt=sel;if(!pt)throw Error("แตะเลือกชิ้นส่วนก่อน");
+  const diff=await readBSD(file);
+  const m=pt.meshes.reduce((a,b)=>b.raw.length>a.raw.length?b:a);
+  if([...diff.keys()].some(i=>i>=m.raw.length))throw Error("slider นี้ไม่ตรงกับ mesh ที่เลือก");
+  const name=file.name.replace(/\.bsd$/i,"");delete defs[name];
+  prep(m);m.morphs[name]=diff;shape[name]=shape[name]||0;
+}
+async function exportNIF(pt){
+  const buf=await pt.src.arrayBuffer(),u=new Uint8Array(buf),d=new DataView(buf);
+  for(const m of pt.meshes){
+    if(!m.base0)continue;
+    const n=m.raw.length,key=new Uint8Array(new Float32Array(m.raw.flat()).buffer);
+    let at=-1;
+    for(let i=u.indexOf(key[0]);i>=0&&at<0;i=u.indexOf(key[0],i+1)){
+      let j=1;while(j<key.length&&u[i+j]===key[j])j++;
+      if(j===key.length)at=i;
+    }
+    if(at<0)throw Error("หาตำแหน่ง vertex ในไฟล์ไม่พบ");
+    const lo=[1e9,1e9,1e9],hi=[-1e9,-1e9,-1e9],out=m.raw.map((v,i)=>{const q=rawDelta(m,i);return v.map((x,k)=>x+q[k]);});
+    out.forEach((v,i)=>v.forEach((x,k)=>{d.setFloat32(at+i*12+k*4,x,true);lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}));
+    // refresh the bounding sphere that follows the normals
+    let p=at+n*12;const flags=d.getUint16(p,true);p+=6;
+    if(d.getUint8(p++))p+=n*12*(flags&0x1000?3:1);
+    const c=lo.map((x,k)=>(x+hi[k])/2);
+    c.forEach((x,k)=>d.setFloat32(p+k*4,x,true));
+    d.setFloat32(p+12,out.reduce((r,v)=>Math.max(r,Math.hypot(...v.map((x,k)=>x-c[k]))),0),true);
+  }
+  let bin="";for(let i=0;i<u.length;i+=32768)bin+=String.fromCharCode(...u.subarray(i,i+32768));
+  Android.saveFile(pt.name,btoa(bin));
+}
+function presets(){try{return JSON.parse(localStorage.getItem("presets"))||{};}catch(e){return{};}}
+function storePresets(p){try{localStorage.setItem("presets",JSON.stringify(p));}catch(e){note("บันทึก preset ไม่ได้");}}
+function slider(text,value,fn){
+  const l=document.createElement("label"),x=document.createElement("input");
+  x.type="range";x.min=0;x.max=100;x.value=value;x.style.width="100%";l.style.display="block";
+  const t=document.createElement("span");t.textContent=text+" "+value;
+  x.oninput=()=>{t.textContent=text+" "+x.value;};
+  x.onchange=()=>{fn(+x.value);applyMorphs();};
+  l.append(t,x);return l;
+}
+function renderMorphs(){
+  morphPanel.innerHTML="<h3>ปรับทรงตัว</h3>";
+  const add=(...e)=>morphPanel.append(...e);
+  add(button("เพิ่มไฟล์ _1",()=>pickFiles(".nif",addHighWeight)),button("เพิ่ม slider .bsd",()=>pickFiles(".bsd",addBSD)),
+    button("โหลด SliderSet (.xml/.osp + .bsd)",pickSet),button("คืนค่าทรง",()=>{for(const n in shape)shape[n]=defs[n]?null:0;renderMorphs();applyMorphs();}),
+    slider("น้ำหนักตัว",weight,v=>weight=v));
+  if(setSel.options.length)add(setSel);
+  for(const n in shape)add(slider(n,Math.round(value(n)),v=>shape[n]=v));
+  const name=document.createElement("input"),list=document.createElement("select"),all=presets();
+  name.placeholder="ชื่อ preset";
+  for(const n in all)list.add(new Option(n));
+  add(name,button("บันทึก",()=>{if(!name.value)return note("ใส่ชื่อ preset ก่อน");all[name.value]={weight,shape:{...shape}};storePresets(all);renderMorphs();}),
+    list,button("เรียกใช้",()=>{const p=all[list.value];if(!p)return;weight=p.weight;Object.assign(shape,p.shape);renderMorphs();applyMorphs();}),
+    button("ลบ preset",()=>{delete all[list.value];storePresets(all);renderMorphs();}),
+    button("ส่งออก .nif (ชิ้นที่เลือก)",()=>{
+      if(!sel||!sel.meshes.some(m=>m.base0))return note("ชิ้นที่เลือกยังไม่มีการปรับทรง");
+      exportNIF(sel).catch(e=>note(e.message));
+    }));
+}
+renderMorphs();
+
+// ===== Havok .hkx (Skyrim LE, 32-bit) skeleton and spline animation reader =====
+function parseHKX(buf){
+  const d=new DataView(buf),u=new Uint8Array(buf);
+  const U=p=>d.getUint32(p,true),F=p=>d.getFloat32(p,true);
+  if(U(0)!==0x57e0e057||u[16]!==4)throw Error("รองรับเฉพาะ .hkx ของ Oldrim (32-bit)");
+  const str=p=>{let s="";while(u[p])s+=String.fromCharCode(u[p++]);return s;};
+  const sec=[];
+  for(let i=0;i<U(20);i++){
+    const h=64+i*48,s=U(h+20);
+    sec.push({name:str(h),s,local:s+U(h+24),global:s+U(h+28),virt:s+U(h+32),exp:s+U(h+36)});
+  }
+  const ptr={},objs=[];
+  for(const c of sec){
+    for(let p=c.local;p+8<=c.global;p+=8)if(U(p)!==0xffffffff)ptr[c.s+U(p)]=c.s+U(p+4);
+    for(let p=c.global;p+12<=c.virt;p+=12)if(U(p)!==0xffffffff)ptr[c.s+U(p)]=sec[U(p+4)].s+U(p+8);
+    for(let p=c.virt;p+12<=c.exp;p+=12)if(U(p)!==0xffffffff)objs.push({at:c.s+U(p),cls:str(sec[U(p+4)].s+U(p+8))});
+  }
+  const list=(at,size,fn)=>Array.from({length:U(at+4)},(_,i)=>fn(ptr[at]+i*size));
+  const out={};
+  for(const{at,cls}of objs){
+    if(cls==="hkaSkeleton"){
+      const sk={
+        parent:list(at+12,2,p=>d.getInt16(p,true)),
+        names:list(at+24,8,p=>str(ptr[p])),
+        ref:list(at+36,48,p=>({t:[F(p),F(p+4),F(p+8)],q:[F(p+16),F(p+20),F(p+24),F(p+28)],s:F(p+32)}))
+      };
+      if(!out.skeleton||sk.names.length>out.skeleton.names.length)out.skeleton=sk;
+    }else if(cls==="hkaAnimationBinding"){
+      out.binding=list(at+16,2,p=>d.getInt16(p,true));
+    }else if(cls==="hkaSplineCompressedAnimation"){
+      out.anim={duration:F(at+12),tracks:U(at+16),floats:U(at+20),frames:U(at+40),perBlock:U(at+48),
+        maskSize:U(at+52),blocks:list(at+68,4,U),data:ptr[at+116],d,u};
+    }
+  }
+  if(!out.skeleton&&!out.anim)throw Error("ไม่พบ skeleton หรืออนิเมชันแบบที่รองรับในไฟล์");
+  return out;
+}
+// three stored quaternion components, the fourth is rebuilt
+function quat3(v,shift,neg){
+  let w=Math.sqrt(Math.max(0,1-v[0]*v[0]-v[1]*v[1]-v[2]*v[2]));
+  v.splice(shift,0,neg?-w:w);return v;
+}
+function decodeBlocks(a){
+  const{d,u}=a;
+  return a.blocks.map(off=>{
+    const start=a.data+off;let p=start+a.maskSize;
+    const align=n=>{p=start+Math.ceil((p-start)/n)*n;};
+    const f=()=>(p+=4,d.getFloat32(p-4,true));
+    const spline=()=>{
+      const n=d.getUint16(p,true),deg=u[p+2];p+=3;
+      const knots=u.subarray(p,p+n+deg+2);p+=n+deg+2;
+      return{n,deg,knots};
+    };
+    const vector=(flags,wide,def)=>{
+      if(!(flags&0xf0)){
+        const v=[0,1,2].map(i=>flags&(1<<i)?f():def);align(4);return{v};
+      }
+      const c=spline();align(4);
+      // read axis by axis: a moving axis stores min/max, a still one stores its value
+      const range=[],fixed=[];
+      for(let i=0;i<3;i++){
+        if(flags&(16<<i))range[i]=[f(),f()];
+        else fixed[i]=flags&(1<<i)?f():def;
+      }
+      c.points=[];
+      for(let k=0;k<=c.n;k++)c.points.push([0,1,2].map(i=>{
+        const r=range[i];
+        if(!r)return fixed[i];
+        let x;if(wide){x=d.getUint16(p,true)/65535;p+=2;}else x=u[p++]/255;
+        return r[0]+(r[1]-r[0])*x;
+      }));
+      align(4);return c;
+    };
+    const quat=type=>{
+      if(type===1){
+        const lo=d.getUint32(p,true),hi=u[p+4];p+=5;
+        const vals=[lo&4095,(lo>>>12)&4095,(lo>>>24)|((hi&15)<<8)].map(x=>(x-2047)*0.000345436);
+        return quat3(vals,(hi>>4)&3,(hi>>6)&1);
+      }
+      if(type===2){
+        const x=[0,2,4].map(o=>d.getUint16(p+o,true));p+=6;
+        return quat3(x.map(n=>((n&0x7fff)-16383)*0.000043161),((x[1]>>14)&2)|(x[0]>>15),x[2]>>15);
+      }
+      throw Error("การบีบอัด rotation แบบนี้ยังไม่รองรับ ("+type+")");
+    };
+    const rotation=(flags,type)=>{
+      if(flags&0xf0){
+        const c=spline();if(type===2)align(2);
+        c.points=[];for(let k=0;k<=c.n;k++)c.points.push(quat(type));
+        align(4);return c;
+      }
+      const v=flags&15?quat(type):[0,0,0,1];align(4);return{v};
+    };
+    return Array.from({length:a.tracks},(_,i)=>{
+      const m=start+i*4,q=u[m];
+      const t=vector(u[m+1],(q&3)===1,0),r=rotation(u[m+2],(q>>2)&15),s=vector(u[m+3],(q>>6)===1,1);
+      return{t,r,s};
+    });
+  });
+}
+function sample(c,x){ // B-spline (de Boor)
+  if(c.v)return c.v;
+  const{n,deg,knots:k,points}=c;
+  let span=deg;while(span<n&&x>=k[span+1])span++;
+  const P=[];for(let j=0;j<=deg;j++)P.push(points[span-deg+j].slice());
+  for(let r=1;r<=deg;r++)for(let j=deg;j>=r;j--){
+    const i=span-deg+j,den=k[i+deg-r+1]-k[i],w=den?(x-k[i])/den:0;
+    P[j]=P[j].map((v,c2)=>(1-w)*P[j-1][c2]+w*v);
+  }
+  return P[deg];
+}
+function qsMatrix({t,q,s}){
+  const l=Math.hypot(...q)||1,[x,y,z,w]=q.map(v=>v/l);
+  return{t,s,R:[1-2*(y*y+z*z),2*(x*y-z*w),2*(x*z+y*w),
+    2*(x*y+z*w),1-2*(x*x+z*z),2*(y*z-x*w),
+    2*(x*z-y*w),2*(y*z+x*w),1-2*(x*x+y*y)]};
+}
+// world transform of every bone at a frame
+function hkxWorlds(skel,clip,frame){
+  const a=clip.anim,step=a.perBlock-1;
+  const b=Math.min(clip.blocks.length-1,Math.floor(frame/step)),x=frame-b*step;
+  const local=skel.ref.slice();
+  clip.blocks[b].forEach((tr,i)=>{
+    const bone=clip.binding&&clip.binding.length?clip.binding[i]:i;
+    if(bone>=0&&bone<local.length)local[bone]={t:sample(tr.t,x),q:sample(tr.r,x),s:1}; // Skyrim ignores scale in animations
+  });
+  const com=skel.names.indexOf("NPC COM [COM ]");
+  const track=clip.binding&&clip.binding.length?clip.binding.indexOf(com):com;
+  if(track>=0&&a.frames>1){
+    const at=g=>{const k=Math.min(clip.blocks.length-1,Math.floor(g/step));return sample(clip.blocks[k][track].t,g-k*step);};
+    const first=at(0),last=at(a.frames-1),part=frame/(a.frames-1);
+    local[com]={...local[com],t:local[com].t.map((v,k)=>k<2?v-(last[k]-first[k])*part:v)};
+  }
+  const world=[],get=i=>world[i]||(world[i]=skel.parent[i]<0?qsMatrix(local[i]):mul(get(skel.parent[i]),qsMatrix(local[i])));
+  return Object.fromEntries(skel.names.map((n,i)=>[n,get(i)]));
+}
+
+// ===== animation player =====
+const anim={skel:null,clips:{},name:"",frame:0,speed:1,playing:false,active:false,last:0};
+function showFrame(){
+  const clip=anim.clips[anim.name];if(!clip||!anim.skel)return;
+  const W=hkxWorlds(anim.skel,clip,anim.frame);anim.active=true;
+  for(const pt of parts)for(const m of pt.meshes){
+    const known=m.bones.find(b=>W[b.name]);if(!known)continue;
+    if(!m.rawF32||m.rawFor!==weight+JSON.stringify(shape)){ // includes body sliders
+      m.rawF32=new Float32Array(m.raw.length*3);m.rawFor=weight+JSON.stringify(shape);
+      m.raw.forEach((v,i)=>{const d=m.base0?rawDelta(m,i):[0,0,0];for(let k=0;k<3;k++)m.rawF32[i*3+k]=v[k]+d[k];});
+    }
+    const n=m.raw.length,r=m.rawF32,sum=m.animSum||(m.animSum=new Float32Array(n*4));sum.fill(0);
+    for(const b of m.bones){
+      const use=W[b.name]?b:known; // extra bones (hair etc.) follow a known one
+      const{R,t,s}=mul(W[use.name],use.x);
+      for(let j=0;j<b.idx.length;j++){
+        const i=b.idx[j],w=b.w[j],x=r[i*3]*s,y=r[i*3+1]*s,z=r[i*3+2]*s,a=i*4;
+        sum[a]+=(R[0]*x+R[1]*y+R[2]*z+t[0])*w;
+        sum[a+1]+=(R[3]*x+R[4]*y+R[5]*z+t[1])*w;
+        sum[a+2]+=(R[6]*x+R[7]*y+R[8]*z+t[2])*w;
+        sum[a+3]+=w;
+      }
+    }
+    for(let i=0;i<n;i++){const w=sum[i*4+3];if(w>0)for(let k=0;k<3;k++)m.vF32[i*3+k]=sum[i*4+k]/w-pt.auto[k];}
+    fill(m);
+  }
+  draw();pinLayer.style.display="none";
+}
+function tick(now){
+  if(!anim.playing)return;
+  const a=anim.clips[anim.name].anim,last=a.frames-1;
+  const fps=a.duration>0?last/a.duration:30;
+  anim.frame=(anim.frame+Math.min(0.1,(now-anim.last)/1000)*fps*anim.speed)%Math.max(last,1);
+  anim.last=now;frameBar.value=anim.frame;showFrame();
+  requestAnimationFrame(tick);
+}
+function play(on){
+  if(on&&!(anim.skel&&anim.clips[anim.name]))return note("โหลด skeleton_female.hkx และไฟล์อนิเมชันก่อน");
+  if(on&&!parts.length)return note("เพิ่มชิ้นส่วน .nif ก่อน");
+  const was=anim.playing;anim.playing=on;playBtn.textContent=on?"⏸ หยุดชั่วคราว":"▶ เล่น";
+  if(on&&!was){anim.last=performance.now();requestAnimationFrame(tick);}
+}
+function stopAnim(){
+  play(false);if(!anim.active)return;anim.active=false;anim.frame=0;frameBar.value=0;
+  for(const pt of parts)for(const m of pt.meshes){m.vF32.set(m.baseF32);fill(m);}
+  pose();draw();
+}
+const animPanel=document.createElement("div");animPanel.className="panel";morphPanel.after(animPanel);
+animPanel.innerHTML="<h3>อนิเมชัน (.hkx)</h3>";
+const clipSel=document.createElement("select"),frameBar=document.createElement("input"),speedSel=document.createElement("select");
+function chooseClip(){
+  anim.name=clipSel.value;anim.frame=0;
+  const c=anim.clips[anim.name];if(c){frameBar.max=c.anim.frames-1;frameBar.value=0;}
+}
+clipSel.onchange=()=>{chooseClip();if(anim.active)showFrame();};
+frameBar.type="range";frameBar.min=0;frameBar.max=0;frameBar.value=0;frameBar.style.width="100%";
+frameBar.oninput=()=>{play(false);anim.frame=+frameBar.value;showFrame();};
+for(const v of [0.25,0.5,1,1.5,2])speedSel.add(new Option("ความเร็ว "+v+"x",v));
+speedSel.value=1;speedSel.onchange=()=>anim.speed=+speedSel.value;
+const playBtn=button("▶ เล่น",()=>play(!anim.playing));
+async function addHKX(file){
+  const h=parseHKX(await file.arrayBuffer());
+  if(h.anim){
+    h.blocks=decodeBlocks(h.anim);
+    if(!(file.name in anim.clips))clipSel.add(new Option(file.name,file.name));
+    anim.clips[file.name]=h;
+    if(!anim.name){clipSel.value=file.name;chooseClip();}
+  }else if(h.skeleton){anim.skel=h.skeleton;}
+}
+animPanel.append(button("โหลด .hkx (skeleton + ท่า)",()=>{
+  const x=document.createElement("input");x.type="file";x.multiple=true;x.accept=".hkx";x.hidden=true;document.body.append(x);
+  x.onchange=async()=>{
+    const errors=[];
+    for(const f of [...x.files]){try{await addHKX(f);}catch(e){errors.push(f.name+": "+e.message);}}
+    x.remove();
+    note(errors.join(" | ")||(anim.skel?"โหลดแล้ว "+Object.keys(anim.clips).length+" ท่า":"ยังไม่ได้เลือก skeleton_female.hkx"));
+  };
+  x.click();
+}),clipSel,playBtn,button("■ กลับท่าเดิม",stopAnim),speedSel,frameBar);
