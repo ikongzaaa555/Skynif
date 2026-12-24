@@ -1121,7 +1121,7 @@ const hudRow2=document.createElement("div");
 hudRow2.style.cssText="display:flex;gap:6px;flex-wrap:wrap";
 const pinToggleBtn=document.createElement("button");
 pinToggleBtn.style.cssText="padding:7px 10px;font-size:12px";
-pinToggleBtn.onclick=()=>{showPins=!showPins;syncPoserUI();draw();};
+pinToggleBtn.onclick=()=>{showPins=!showPins;toolbarPinBtn.textContent="จุดควบคุม: "+(showPins?"เปิด":"ปิด");syncPoserUI();draw();};
 
 const filterToggleBtn=document.createElement("button");
 filterToggleBtn.style.cssText="padding:7px 10px;font-size:12px";
@@ -1201,6 +1201,7 @@ function syncPoserUI(){
   hudRow1.style.display=poseMode==="fk"?"flex":"none";
   for(const[ax,b]of axisBtns)b.style.background=poseAxis===ax?"#0284c7":"#315d88";
   pinToggleBtn.textContent="จุดควบคุม: "+(showPins?"เปิด":"ปิด");
+  toolbarPinBtn.textContent="จุดควบคุม: "+(showPins?"เปิด":"ปิด");
   filterToggleBtn.style.display=poseMode==="fk"?"inline-block":"none";
   filterToggleBtn.textContent=showAllBones?"แสดง: ทุกข้อ":"แสดง: ข้อหลัก";
 }
@@ -1266,14 +1267,33 @@ const autoBtn=button("",()=>{
 const label=()=>autoBtn.textContent="Texture อัตโนมัติ: "+(autoOn?"เปิด":"ปิด");
 label();bar.append(autoBtn);
 
-// ===== ปุ่มซ่อนจุดกลางจอ =====
-let showDot=true;
-const dotBtn=button("จุดกลาง: เปิด",()=>{
+// ===== ปุ่มซ่อนจุดกลางจอ (ค่าเริ่มต้น: ปิด) =====
+let showDot=false;
+dot.style.display="none";
+const dotBtn=button("จุดกลาง: ปิด",()=>{
   showDot=!showDot;
   dot.style.display=showDot?"block":"none";
   dotBtn.textContent="จุดกลาง: "+(showDot?"เปิด":"ปิด");
 });
 bar.append(dotBtn);
+
+// ===== ปุ่มเปิด/ปิดจุดควบคุมข้อต่อ (ภาพที่ 2) =====
+const toolbarPinBtn=button("จุดควบคุม: เปิด",()=>{
+  showPins=!showPins;
+  toolbarPinBtn.textContent="จุดควบคุม: "+(showPins?"เปิด":"ปิด");
+  syncPoserUI();
+  draw();
+});
+bar.append(toolbarPinBtn);
+
+// ===== ปุ่มเปิด/ปิดไฮไลท์ชิ้นโมเดลที่เลือก =====
+let showHighlight=true;
+const hlBtn=button("ไฮไลท์: เปิด",()=>{
+  showHighlight=!showHighlight;
+  hlBtn.textContent="ไฮไลท์: "+(showHighlight?"เปิด":"ปิด");
+  draw();
+});
+bar.append(hlBtn);
 
 // ===== ปุ่มเต็มจอ (custom fullscreen) =====
 let isFullscreen=false;
@@ -1893,16 +1913,78 @@ cv.onpointerup=cv.onpointercancel=e=>{stroke=null;baseUp(e);};
 const maskCv=document.createElement("canvas");
 maskCv.style.cssText="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none";
 cv.parentElement.append(maskCv);
+function pickPartAt(clientX,clientY){
+  const rect=cv.getBoundingClientRect();
+  const tx=clientX-rect.left,ty=clientY-rect.top;
+  let bestPart=null,bestScore=Infinity;
+  for(const pt of parts){
+    if(!pt.on)continue;
+    const off=posOf(pt);
+    for(const m of pt.meshes){
+      const v=m.vF32,nv=v.length/3;
+      const step=nv>4000?3:1;
+      for(let i=0;i<nv;i+=step){
+        const k=i*3;
+        const p=projectPoint([v[k]+off[0],v[k+1]+off[1],v[k+2]+off[2]]);
+        const d2=(p.x-tx)**2+(p.y-ty)**2;
+        if(d2<1200){
+          const score=d2-p.z*0.35;
+          if(score<bestScore){bestScore=score;bestPart=pt;}
+        }
+      }
+    }
+  }
+  return bestPart;
+}
+
 const baseDraw=draw;
 draw=function(){
   baseDraw();
   const g=maskCv.getContext("2d");if(!g)return;
   maskCv.width=cv.clientWidth;maskCv.height=cv.clientHeight;
   if(!sel||isFullscreen)return;
+  // ไฮไลท์รอบ/บนชิ้นโมเดลที่เลือก
+  if(showHighlight&&sel.on){
+    let minX=1e9,minY=1e9,maxX=-1e9,maxY=-1e9;
+    g.fillStyle="rgba(34,211,238,0.22)";
+    for(const m of sel.meshes){
+      const pts=screenPoints(m,sel);
+      const step=pts.length>3000?2:1;
+      for(let i=0;i<pts.length;i+=step){
+        const q=pts[i];
+        if(q.x<minX)minX=q.x;if(q.x>maxX)maxX=q.x;
+        if(q.y<minY)minY=q.y;if(q.y>maxY)maxY=q.y;
+        g.fillRect(q.x-1.5,q.y-1.5,3,3);
+      }
+    }
+    if(minX<=maxX&&minY<=maxY){
+      g.strokeStyle="rgba(34,211,238,0.9)";
+      g.lineWidth=2;
+      g.setLineDash([6,4]);
+      g.strokeRect(minX-4,minY-4,(maxX-minX)+8,(maxY-minY)+8);
+      g.setLineDash([]);
+    }
+  }
   g.fillStyle="#f43f5e";
   for(const m of sel.meshes){
     if(!m.mask||!m.mask.includes(1))continue;
     screenPoints(m,sel).forEach((q,i)=>{if(m.mask[i])g.fillRect(q.x-1,q.y-1,2,2);});
+  }
+};
+
+// จิ้มสั้นๆ บนโมเดลเพื่อเลือกชิ้นส่วน (หัว ตัว มือ เท้า ฯลฯ)
+let tapDown=[0,0];
+const tapBaseDown=cv.onpointerdown,tapBaseUp=cv.onpointerup;
+cv.onpointerdown=e=>{
+  tapDown=[e.clientX,e.clientY];
+  tapBaseDown(e);
+};
+cv.onpointerup=e=>{
+  const dist=Math.hypot(e.clientX-tapDown[0],e.clientY-tapDown[1]);
+  tapBaseUp(e);
+  if(dist<8&&!isFullscreen&&tool==="off"&&!multi){
+    const hit=pickPartAt(e.clientX,e.clientY);
+    if(hit){sel=hit;refresh();}
   }
 };
 // ----- panel -----
@@ -1935,3 +2017,104 @@ function renderEdit(){
   }));
 }
 renderEdit();
+
+
+// ===== Preset นำเข้าโมเดล (จดจำไฟล์ Mesh & Texture ที่เคยนำเข้า) =====
+const importPresetPanel=document.createElement("div");
+importPresetPanel.className="panel";
+editPanel.after(importPresetPanel);
+
+function getImportPresets(){
+  try{return JSON.parse(localStorage.getItem("importPresets"))||{};}catch(e){return{};}
+}
+function setImportPresets(p){
+  try{localStorage.setItem("importPresets",JSON.stringify(p));}catch(e){note("บันทึก Preset นำเข้าไม่ได้");}
+}
+function b64ToBuf(b64){
+  const bin=atob(b64),u=new Uint8Array(bin.length);
+  for(let i=0;i<bin.length;i++)u[i]=bin.charCodeAt(i);
+  return u.buffer;
+}
+async function loadImportPreset(name){
+  const all=getImportPresets(),p=all[name];
+  if(!p)return note("ไม่พบ Preset: "+name);
+  if(typeof Android==="undefined"||!Android.readMesh){
+    return note("ฟีเจอร์โหลด Preset อัตโนมัติต้องใช้งานในแอป Android (และตั้งโฟลเดอร์ Mesh/Texture ก่อน)");
+  }
+  const missingMesh=[],missingTex=[];
+  parts=[];nextColor=0;
+  for(const item of p.parts){
+    const b64=Android.readMesh(item.name);
+    if(!b64){missingMesh.push(item.name);continue;}
+    try{
+      const buf=b64ToBuf(b64);
+      const meshes=parseNIF(buf).map(upload);
+      if(!meshes.length)continue;
+      const pt={
+        name:item.name,
+        src:new File([buf],item.name),
+        meshes,
+        on:item.on!==false,
+        off:Array.isArray(item.off)?item.off:[0,0,0],
+        lock:!!item.lock,
+        col:COLORS[nextColor++%COLORS.length]
+      };
+      // โหลด Texture ที่เคยผูกไว้กับแต่ละ mesh
+      for(const texInfo of (item.textures||[])){
+        if(!texInfo.texName)continue;
+        const tData=Android.readTexture(texInfo.texName);
+        if(!tData){missingTex.push(texInfo.texName);continue;}
+        const tex=await loadTexture({name:texInfo.texName,arrayBuffer:async()=>b64ToBuf(tData)});
+        for(const m of pt.meshes){
+          if((m.file||"")===(texInfo.file||"")){
+            m.tex=tex;m.texName=texInfo.texName;m.isManual=!!texInfo.isManual;m.fromAuto=false;
+          }
+        }
+      }
+      parts.push(pt);
+    }catch(e){missingMesh.push(item.name);}
+  }
+  align();invalidateJoints();pose();fit();refresh();
+  let msg="โหลด Preset '"+name+"' สำเร็จ ("+parts.length+" ชิ้น)";
+  if(missingMesh.length)msg+=" · ไม่พบ Mesh: "+missingMesh.join(", ");
+  if(missingTex.length)msg+=" · ไม่พบ Texture: "+[...new Set(missingTex)].join(", ");
+  note(msg);
+}
+function renderImportPresets(){
+  importPresetPanel.innerHTML="<h3>Preset นำเข้าโมเดล (จำ Mesh + Texture)</h3>";
+  const all=getImportPresets();
+  const nameInput=document.createElement("input");
+  nameInput.placeholder="ชื่อ Preset (เช่น ชุดหลัก)";
+  const selList=document.createElement("select");
+  for(const k in all)selList.add(new Option(k,k));
+  const saveBtn=button("บันทึก Preset",()=>{
+    const k=nameInput.value.trim();
+    if(!k)return note("กรุณาใส่ชื่อ Preset ก่อน");
+    if(!parts.length)return note("ยังไม่มีโมเดลให้บันทึก");
+    all[k]={
+      parts:parts.map(pt=>({
+        name:pt.name,
+        off:pt.off,
+        lock:pt.lock,
+        on:pt.on,
+        textures:[...new Set(pt.meshes.map(m=>m.file))].map(file=>{
+          const m=pt.meshes.find(x=>x.file===file);
+          return{file:file||"",texName:m.texName||(m.tex?m.file:null),isManual:!!m.isManual};
+        }).filter(t=>t.texName)
+      }))
+    };
+    setImportPresets(all);
+    nameInput.value="";
+    renderImportPresets();
+    note("บันทึก Preset '"+k+"' แล้ว");
+  });
+  const loadBtn=button("โหลด Preset",()=>{if(selList.value)loadImportPreset(selList.value);});
+  const delBtn=button("ลบ Preset",()=>{
+    if(!selList.value)return;
+    delete all[selList.value];
+    setImportPresets(all);
+    renderImportPresets();
+  });
+  importPresetPanel.append(nameInput,saveBtn,selList,loadBtn,delBtn);
+}
+renderImportPresets();
