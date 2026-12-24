@@ -51,7 +51,19 @@ class MainActivity : Activity() {
 
             @JavascriptInterface
             fun readTexture(path: String): String? = try {
-                findTexture(path)?.let { uri ->
+                val baseName = path.replace('\\', '/').substringAfterLast('/')
+                readBySavedUri(baseName) ?: findTexture(path)?.let { uri ->
+                    contentResolver.openInputStream(uri)?.use {
+                        Base64.encodeToString(it.readBytes(), Base64.NO_WRAP)
+                    }
+                }
+            } catch (e: Exception) {
+                null
+            }
+
+            @JavascriptInterface
+            fun readMesh(name: String): String? = try {
+                readBySavedUri(name) ?: findMesh(name)?.let { uri ->
                     contentResolver.openInputStream(uri)?.use {
                         Base64.encodeToString(it.readBytes(), Base64.NO_WRAP)
                     }
@@ -145,12 +157,84 @@ class MainActivity : Activity() {
     }
 
     // among files with the same name, prefer the one whose folders match the NIF path
+    @Volatile private var meshIndex: Map<String, List<Pair<String, Uri>>>? = null
+
+    private fun buildMeshIndex(): Map<String, List<Pair<String, Uri>>> {
+        val index = HashMap<String, MutableList<Pair<String, Uri>>>()
+        val saved = getPreferences(MODE_PRIVATE).getString("mesh", null) ?: return index
+        val tree = Uri.parse(saved)
+        val queue = ArrayDeque<Pair<String, String>>()
+        queue.add(DocumentsContract.getTreeDocumentId(tree) to "")
+        val columns = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        while (queue.isNotEmpty()) {
+            val (id, dir) = queue.removeFirst()
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
+            contentResolver.query(children, columns, null, null, null)?.use { c ->
+                while (c.moveToNext()) {
+                    val name = c.getString(1)?.lowercase() ?: continue
+                    if (c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        queue.add(c.getString(0) to "$dir$name/")
+                    } else if (name.endsWith(".nif")) {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(tree, c.getString(0))
+                        index.getOrPut(name) { mutableListOf() }.add("$dir$name" to uri)
+                    }
+                }
+            }
+        }
+        return index
+    }
+
+    private fun findMesh(path: String): Uri? {
+        val wanted = path.replace('\\', '/').lowercase().split('/').reversed()
+        val index = meshIndex ?: buildMeshIndex().also { meshIndex = it }
+        return index[wanted.first()]?.maxByOrNull { (found, _) ->
+            found.split('/').reversed().zip(wanted).takeWhile { it.first == it.second }.size
+        }?.second
+    }
+
     private fun findTexture(path: String): Uri? {
         val wanted = path.replace('\\', '/').lowercase().split('/').reversed()
         val index = textureIndex ?: buildIndex().also { textureIndex = it }
         return index[wanted.first()]?.maxByOrNull { (found, _) ->
             found.split('/').reversed().zip(wanted).takeWhile { it.first == it.second }.size
         }?.second
+    }
+
+    // ===== จำ URI ถาวรของไฟล์ที่เคยเลือก (ไม่ต้องตั้งโฟลเดอร์พื้นฐาน) =====
+    private fun saveFileUri(name: String, uri: Uri) {
+        try {
+            contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        } catch (_: Exception) {}
+        getPreferences(MODE_PRIVATE).edit()
+            .putString("uri:${name.lowercase()}", uri.toString())
+            .apply()
+    }
+
+    private fun readBySavedUri(name: String): String? {
+        val saved = getPreferences(MODE_PRIVATE)
+            .getString("uri:${name.lowercase()}", null) ?: return null
+        return try {
+            contentResolver.openInputStream(Uri.parse(saved))?.use {
+                Base64.encodeToString(it.readBytes(), Base64.NO_WRAP)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun getFileName(uri: Uri): String? {
+        contentResolver.query(
+            uri, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
+        )?.use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
     }
 
     private var pendingSave: ByteArray? = null
@@ -191,6 +275,8 @@ class MainActivity : Activity() {
                 if (key == "texture") {
                     textureIndex = null
                     webView.evaluateJavascript("autoReload()", null)
+                } else {
+                    meshIndex = null
                 }
             }
         }
@@ -201,6 +287,11 @@ class MainActivity : Activity() {
                 resultCode != RESULT_OK -> null
                 clip != null -> Array(clip.itemCount) { clip.getItemAt(it).uri }
                 else -> data?.data?.let { arrayOf(it) }
+            }
+
+            // จดจำตำแหน่งไฟล์ถาวรทุกไฟล์ที่ผู้ใช้เลือก
+            result?.forEach { uri ->
+                getFileName(uri)?.let { name -> saveFileUri(name, uri) }
             }
 
             fileCallback?.onReceiveValue(result)
