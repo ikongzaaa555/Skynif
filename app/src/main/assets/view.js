@@ -239,6 +239,9 @@ function refresh(){
     }
   });
   el("info").textContent=parts.length?`${parts.length} parts loaded`:"No file loaded";
+  if(typeof updatePartsCount==="function")updatePartsCount(parts.length);
+  if(typeof updateStatus==="function")updateStatus(parts.length?parts.length+" part(s) loaded":"No model loaded",parts.length>0);
+  if(typeof updateInfoPanel==="function")updateInfoPanel();
   draw();
 }function projectPoint(P){
   const a=Math.cos(yaw),b=Math.sin(yaw),e=Math.cos(pitch),g=Math.sin(pitch);
