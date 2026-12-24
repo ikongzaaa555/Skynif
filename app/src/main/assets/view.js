@@ -77,7 +77,19 @@ async function addFiles(input){
 
 let sel=null,mode=0,pan=[0,0],view={c:[0,0,0],size:1};
 const texCache={};
-function applyCache(){for(const pt of parts)for(const m of pt.meshes){const t=texCache[m.file.toLowerCase()];if(t){m.tex=t;m.fromAuto=false;}}}
+function applyCache() {
+  for (const pt of parts) {
+    for (const m of pt.meshes) {
+      if (m.isManual) continue;
+      const t = texCache[m.file.toLowerCase()];
+      if (t) {
+        m.tex = t;
+        m.texName = m.file;
+        m.fromAuto = false;
+      }
+    }
+  }
+}
 const el=x=>document.getElementById(x);
 function saved(name){
   try{const d=JSON.parse(localStorage.getItem("pos2:"+name));if(d)return d;}catch(e){}
@@ -129,18 +141,29 @@ texInput.multiple=true;texInput.accept=".dds,.png,.jpg";
 document.querySelector(".toolbar").append(
   button("ตั้งโฟลเดอร์ Mesh",()=>Android.setFolder("mesh")),
   button("ตั้งโฟลเดอร์ Texture",()=>Android.setFolder("texture")));
-texInput.onchange=async()=>{
-  const files=[...texInput.files],errors=[];
-  for(const file of files){
-    try{
-      const tex=await loadTexture(file),key=file.name.toLowerCase();
-      texCache[key]=tex;
-      const known=parts.some(pt=>pt.meshes.some(m=>m.file.toLowerCase()===key));
-      if(!known&&files.length===1&&texTarget)for(const m of texTarget){m.tex=tex;m.fromAuto=false;}
-    }catch(e){errors.push(file.name+": "+e.message);}
+texInput.onchange = async () => {
+  const files = [...texInput.files], errors = [];
+  for (const file of files) {
+    try {
+      const tex = await loadTexture(file), key = file.name.toLowerCase();
+      texCache[key] = tex;
+      if (texTarget && files.length === 1) {
+        for (const m of texTarget) {
+          m.tex = tex;
+          m.texName = file.name;
+          m.fromAuto = false;
+          m.isManual = true;
+        }
+      }
+    } catch (e) {
+      errors.push(file.name + ": " + e.message);
+    }
   }
-  applyCache();texInput.value="";refresh();
-  if(errors.length)el("info").textContent=errors.join(" | ");
+  applyCache();
+  texInput.value = "";
+  texTarget = null;
+  refresh();
+  if (errors.length) el("info").textContent = errors.join(" | ");
 };
 
 async function loadTexture(file){
@@ -193,12 +216,25 @@ function refresh(){
       button(pt.on?"ซ่อน":"แสดง",()=>pt.on=!pt.on),
       button("✕",()=>{parts.splice(i,1);align();invalidateJoints();pose();}));
     list.append(row);
-    for(const file of new Set(pt.meshes.map(m=>m.file))){
-      const sub=document.createElement("div"),label=document.createElement("span");
-      const group=pt.meshes.filter(m=>m.file===file);
-      sub.className="part";
-      label.textContent=(group[0].tex?"✓ ":"○ ")+(file||"ไม่ระบุ texture");
-      sub.append(label,button("DDS",()=>{texTarget=group;texInput.click();}));
+    for (const file of new Set(pt.meshes.map(m => m.file))) {
+      const sub = document.createElement("div"), label = document.createElement("span");
+      const group = pt.meshes.filter(m => m.file === file);
+      sub.className = "part";
+      const curName = group[0].texName || file || "ไม่ระบุ texture";
+      label.textContent = (group[0].tex ? "✓ " : "○ ") + curName;
+      sub.append(
+        label,
+        button("DDS", () => { texTarget = group; texInput.click(); }),
+        button("ล้าง", () => {
+          for (const m of group) {
+            m.tex = null;
+            m.texName = null;
+            m.isManual = false;
+            m.fromAuto = false;
+          }
+          refresh();
+        })
+      );
       list.append(sub);
     }
   });
@@ -1326,7 +1362,7 @@ function prep(m){
   m.morphs={};
 }
 function rawDelta(m,i){
-  const d=[0,0,0];
+  const d=m.edit?[m.edit[i*3],m.edit[i*3+1],m.edit[i*3+2]]:[0,0,0];
   if(m.d1)for(let k=0;k<3;k++)d[k]+=m.d1[i*3+k]*weight/100;
   for(const n in m.morphs){
     const v=m.morphs[n].get(i),s=amount(n)/100;
@@ -1444,7 +1480,11 @@ async function exportNIF(pt){
     out.forEach((v,i)=>v.forEach((x,k)=>{d.setFloat32(at+i*12+k*4,x,true);lo[k]=Math.min(lo[k],x);hi[k]=Math.max(hi[k],x);}));
     // refresh the bounding sphere that follows the normals
     let p=at+n*12;const flags=d.getUint16(p,true);p+=6;
-    if(d.getUint8(p++))p+=n*12*(flags&0x1000?3:1);
+    if(d.getUint8(p++)){
+      const nr=normalsOf(out,m.tri);
+      nr.forEach((v,i)=>v.forEach((x,k)=>d.setFloat32(p+i*12+k*4,x,true)));
+      p+=n*12*(flags&0x1000?3:1);
+    }
     const c=lo.map((x,k)=>(x+hi[k])/2);
     c.forEach((x,k)=>d.setFloat32(p+k*4,x,true));
     d.setFloat32(p+12,out.reduce((r,v)=>Math.max(r,Math.hypot(...v.map((x,k)=>x-c[k]))),0),true);
@@ -1699,3 +1739,199 @@ animPanel.append(button("โหลด .hkx (skeleton + ท่า)",()=>{
   };
   x.click();
 }),clipSel,playBtn,button("■ กลับท่าเดิม",stopAnim),speedSel,frameBar);
+
+// ===== outfit editing: brush, mask, conform, fix clipping, transform =====
+function normalsOf(v,tri){ // smooth normals, shared across vertices at the same position
+  const key=v.map(p=>p.map(x=>x.toFixed(3)).join()),sum={};
+  for(let i=0;i<tri.length;i+=3){
+    const[a,b,c]=[v[tri[i]],v[tri[i+1]],v[tri[i+2]]],e=b.map((x,k)=>x-a[k]),g=c.map((x,k)=>x-a[k]);
+    const n=[e[1]*g[2]-e[2]*g[1],e[2]*g[0]-e[0]*g[2],e[0]*g[1]-e[1]*g[0]];
+    for(let j=0;j<3;j++){const q=sum[key[tri[i+j]]]||(sum[key[tri[i+j]]]=[0,0,0]);for(let k=0;k<3;k++)q[k]+=n[k];}
+  }
+  return key.map(k=>{const q=sum[k]||[0,0,1],l=Math.hypot(...q)||1;return q.map(x=>x/l);});
+}
+let tool="off",radius=3,power=30,margin=0.3,refPart=null;
+const undoStack=[];
+function ready(m){
+  prep(m);
+  if(!m.edit){m.edit=new Float32Array(m.raw.length*3);m.mask=new Uint8Array(m.raw.length);}
+}
+const pointsOf=m=>m.raw.map((_,i)=>[0,1,2].map(k=>m.baseF32[i*3+k]));
+function addMove(m,i,w){ // w is a model-space movement
+  const R=m.R.R,s=m.R.s;
+  for(let k=0;k<3;k++)m.edit[i*3+k]+=(R[k]*w[0]+R[3+k]*w[1]+R[6+k]*w[2])/s;
+}
+function snapshot(pt){
+  pt.meshes.forEach(ready);
+  undoStack.push(pt.meshes.map(m=>[m,m.edit.slice(),m.mask.slice()]));
+  if(undoStack.length>20)undoStack.shift();
+}
+function commit(){for(const pt of parts)for(const m of pt.meshes)m.rawFor=null;applyMorphs();}
+function needSel(){if(!sel)note("แตะเลือกชิ้นส่วนก่อน");return sel;}
+// uniform grid for nearest-vertex search
+function gridOf(points,size){
+  const g=new Map();
+  points.forEach((p,i)=>{const k=p.map(x=>Math.floor(x/size)).join();(g.get(k)||g.set(k,[]).get(k)).push(i);});
+  return p=>{
+    const c=p.map(x=>Math.floor(x/size)),found=[];
+    for(let x=-1;x<2;x++)for(let y=-1;y<2;y++)for(let z=-1;z<2;z++)
+      for(const i of g.get([c[0]+x,c[1]+y,c[2]+z].join())||[])found.push([Math.hypot(...points[i].map((v,k)=>v-p[k])),i]);
+    return found.sort((a,b)=>a[0]-b[0]);
+  };
+}
+function bodyData(){
+  const body=refPart;
+  if(!body||!parts.includes(body))throw Error("เลือกลำตัวอ้างอิงก่อน");
+  if(body===sel)throw Error("ลำตัวอ้างอิงต้องเป็นคนละชิ้นกับชุด");
+  const pts=[],nrm=[],delta=[];
+  for(const m of body.meshes){
+    prep(m);const v=pointsOf(m),n=normalsOf(v,m.tri),off=posOf(body);
+    v.forEach((p,i)=>{
+      pts.push(p.map((x,k)=>x+off[k]));nrm.push(n[i]);
+      delta.push(p.map((x,k)=>x-m.base0[i*3+k]));
+    });
+  }
+  return{pts,nrm,delta,near:gridOf(pts,3)};
+}
+function conform(){ // the outfit follows the body's slider movement
+  const pt=needSel();if(!pt)return;
+  const b=bodyData();
+  if(!b.delta.some(d=>Math.hypot(...d)>0.001))throw Error("ปรับทรงลำตัวด้วย slider ก่อน แล้วค่อยกด");
+  snapshot(pt);const off=posOf(pt);
+  for(const m of pt.meshes){
+    m.edit.fill(0);
+    for(let i=0;i<m.raw.length;i++){
+      // measured against the outfit's original shape
+      const p=[0,1,2].map(k=>m.base0[i*3+k]+off[k]),near=b.near(p).slice(0,6);
+      let total=0;const move=[0,0,0];
+      for(const[d,j]of near){const w=1/(d*d+0.05);total+=w;for(let k=0;k<3;k++)move[k]+=b.delta[j][k]*w;}
+      if(total&&!m.mask[i])addMove(m,i,move.map(x=>x/total));
+    }
+  }
+  commit();note("ปรับชุดเข้าทรงแล้ว");
+}
+function fixClipping(){
+  const pt=needSel();if(!pt)return;
+  const b=bodyData();snapshot(pt);const off=posOf(pt);let count=0;
+  for(const m of pt.meshes){
+    pointsOf(m).forEach((v,i)=>{
+      const p=v.map((x,k)=>x+off[k]),hit=b.near(p)[0];
+      if(!hit||m.mask[i])return;
+      const n=b.nrm[hit[1]],depth=p.reduce((a,x,k)=>a+(x-b.pts[hit[1]][k])*n[k],0);
+      if(depth<margin){addMove(m,i,n.map(x=>x*(margin-depth)));count++;}
+    });
+  }
+  commit();note("ดันออกจากผิว "+count+" จุด");
+}
+function transform(move,scale,axis,angle){
+  const pt=needSel();if(!pt)return;snapshot(pt);
+  const all=pt.meshes.flatMap(pointsOf),c=[0,1,2].map(k=>all.reduce((a,p)=>a+p[k],0)/all.length);
+  const R=euler([0,1,2].map(k=>k===axis?angle*Math.PI/180:0));
+  for(const m of pt.meshes)pointsOf(m).forEach((p,i)=>{
+    if(m.mask[i])return;
+    const q=rot(R,p.map((x,k)=>x-c[k]));
+    addMove(m,i,p.map((x,k)=>q[k]*scale+c[k]+move[k]-x));
+  });
+  commit();
+}
+// ----- brush -----
+let stroke=null;
+function screenPoints(m,pt){
+  const off=posOf(pt);
+  return m.raw.map((_,i)=>projectPoint([0,1,2].map(k=>m.vF32[i*3+k]+off[k])));
+}
+function dab(x,y,dx,dy){
+  const pt=sel;let best=null;
+  for(const m of pt.meshes)screenPoints(m,pt).forEach((q,i)=>{
+    if(Math.hypot(q.x-x,q.y-y)<18&&(!best||q.z>best.z))best={m,i,z:q.z};
+  });
+  if(!best)return;
+  const c=[0,1,2].map(k=>best.m.vF32[best.i*3+k]),amount=power/100;
+  const drag=screenDeltaToWorld(dx,dy);
+  for(const m of pt.meshes){
+    const v=m.raw.map((_,i)=>[0,1,2].map(k=>m.vF32[i*3+k])),n=normalsOf(v,m.tri);
+    let avg=null;
+    if(tool==="smooth"){
+      const acc=v.map(()=>[0,0,0,0]);
+      for(let t=0;t<m.tri.length;t+=3)for(let a=0;a<3;a++)for(let b=1;b<3;b++){
+        const q=acc[m.tri[t+a]],o=v[m.tri[t+(a+b)%3]];for(let k=0;k<3;k++)q[k]+=o[k];q[3]++;
+      }
+      avg=acc.map((q,i)=>q[3]?[0,1,2].map(k=>q[k]/q[3]-v[i][k]):[0,0,0]);
+    }
+    v.forEach((p,i)=>{
+      const d=Math.hypot(...p.map((x,k)=>x-c[k]));
+      if(d>radius)return;
+      if(tool==="mask"){m.mask[i]=1;return;}
+      if(tool==="unmask"){m.mask[i]=0;return;}
+      if(m.mask[i])return;
+      const f=(1-(d/radius)**2)**2;
+      if(tool==="move")addMove(m,i,drag.map(x=>x*f));
+      else if(tool==="smooth")addMove(m,i,avg[i].map(x=>x*f*amount));
+      else addMove(m,i,n[i].map(x=>x*f*amount*0.4*(tool==="deflate"?-1:1)));
+    });
+  }
+  commit();
+}
+const at=e=>{const r=cv.getBoundingClientRect();return[e.clientX-r.left,e.clientY-r.top];};
+const baseDown=cv.onpointerdown,baseMove=cv.onpointermove,baseUp=cv.onpointerup;
+cv.onpointerdown=e=>{
+  baseDown(e);
+  if(tool==="off"||isFullscreen||!sel||touch.size>1){stroke=null;return;}
+  dragTarget=null;snapshot(sel);
+  stroke={id:e.pointerId,last:at(e)};
+  if(tool!=="move")dab(...stroke.last,0,0);
+};
+cv.onpointermove=e=>{
+  if(!stroke||stroke.id!==e.pointerId||multi){baseMove(e);return;}
+  const p=at(e),dx=p[0]-stroke.last[0],dy=p[1]-stroke.last[1];
+  if(Math.hypot(dx,dy)<(tool==="move"?3:8))return;
+  dab(...(tool==="move"?stroke.last:p),dx,dy);
+  stroke.last=p;touch.set(e.pointerId,e);
+};
+cv.onpointerup=cv.onpointercancel=e=>{stroke=null;baseUp(e);};
+// ----- masked vertices shown as red dots -----
+const maskCv=document.createElement("canvas");
+maskCv.style.cssText="position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none";
+cv.parentElement.append(maskCv);
+const baseDraw=draw;
+draw=function(){
+  baseDraw();
+  const g=maskCv.getContext("2d");if(!g)return;
+  maskCv.width=cv.clientWidth;maskCv.height=cv.clientHeight;
+  if(!sel||isFullscreen)return;
+  g.fillStyle="#f43f5e";
+  for(const m of sel.meshes){
+    if(!m.mask||!m.mask.includes(1))continue;
+    screenPoints(m,sel).forEach((q,i)=>{if(m.mask[i])g.fillRect(q.x-1,q.y-1,2,2);});
+  }
+};
+// ----- panel -----
+const editPanel=document.createElement("div");editPanel.className="panel";animPanel.after(editPanel);
+function choice(items,fn){
+  const x=document.createElement("select");for(const[v,t]of items)x.add(new Option(t,v));
+  x.onchange=()=>fn(x.value);return x;
+}
+const safely=fn=>()=>{try{fn();}catch(e){note(e.message);}};
+function renderEdit(){
+  editPanel.innerHTML="<h3>แก้ชุด (Outfit)</h3>";
+  const add=(...e)=>editPanel.append(...e);
+  const tools=choice([["off","แปรง: ปิด"],["move","ดัน/ดึง"],["inflate","พอง"],["deflate","ยุบ"],["smooth","เรียบ"],["mask","ทา mask"],["unmask","ลบ mask"]],v=>tool=v);
+  tools.value=tool;
+  add(tools,slider("ขนาดแปรง",radius*10,v=>radius=Math.max(0.5,v/10)),slider("ความแรง",power,v=>power=v),
+    button("ย้อนกลับ",()=>{const u=undoStack.pop();if(!u)return;for(const[m,e,k]of u){m.edit=e;m.mask=k;}commit();}),
+    button("ล้าง mask",()=>{if(sel)for(const m of sel.meshes)if(m.mask)m.mask.fill(0);draw();}));
+  const body=choice([["","ลำตัวอ้างอิง…"],...parts.map((p,i)=>[i,p.name])],v=>refPart=parts[v]||null);
+  body.value=refPart&&parts.includes(refPart)?parts.indexOf(refPart):"";
+  body.onfocus=()=>{if(body.options.length!==parts.length+1)renderEdit();};
+  add(body,button("ปรับชุดตามทรงลำตัว",safely(conform)),button("แก้ชุดทะลุ",safely(fixClipping)),
+    slider("ระยะห่างจากผิว",margin*100,v=>margin=v/100),button("รีเฟรชรายการชิ้น",renderEdit));
+  [["ซ้าย",[-0.25,0,0]],["ขวา",[0.25,0,0]],["หน้า",[0,0.25,0]],["หลัง",[0,-0.25,0]],["ขึ้น",[0,0,0.25]],["ลง",[0,0,-0.25]]]
+    .forEach(([t,v])=>add(button(t,()=>transform(v,1,0,0))));
+  add(button("ขยาย",()=>transform([0,0,0],1.02,0,0)),button("ย่อ",()=>transform([0,0,0],0.98,0,0)));
+  ["X","Y","Z"].forEach((t,i)=>add(button("หมุน "+t+" +5°",()=>transform([0,0,0],1,i,5)),button("−5°",()=>transform([0,0,0],1,i,-5))));
+  add(button("ส่งออก .nif (ชิ้นที่เลือก)",()=>{
+    if(!sel||!sel.meshes.some(m=>m.base0))return note("ชิ้นนี้ยังไม่ได้แก้ไข");
+    exportNIF(sel).catch(e=>note(e.message));
+  }));
+}
+renderEdit();
