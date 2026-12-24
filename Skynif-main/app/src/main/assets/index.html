@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>skynif</title>
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@500;600;700&family=Rajdhani:wght@400;500;600;700&display=swap');
+
+:root {
+  --bg: #0a0e17;
+  --bg2: #0f1624;
+  --bg3: #141c2c;
+  --cyan: #00d4ff;
+  --cyan-dim: #00a8cc;
+  --glow: rgba(0, 212, 255, 0.35);
+  --text: #e8f0ff;
+  --muted: #8ba3c7;
+  --border: #1e2d45;
+}
+
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Rajdhani', 'Segoe UI', sans-serif;
+  overflow-x: hidden;
+}
+
+/* ===== TOP BAR ===== */
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 14px;
+  background: linear-gradient(180deg, #121a2a, #0d1420);
+  border-bottom: 1px solid var(--border);
+  position: relative;
+  box-shadow: 0 4px 18px rgba(0,0,0,0.4);
+}
+
+header::after {
+  content: '';
+  position: absolute;
+  left: 0; right: 0; bottom: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--cyan), transparent);
+  opacity: 0.45;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.brand svg {
+  width: 32px;
+  height: 32px;
+  filter: drop-shadow(0 0 6px var(--glow));
+}
+
+.brand h2 {
+  margin: 0;
+  font-family: 'Orbitron', sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 1.4px;
+  background: linear-gradient(90deg, #fff, var(--cyan));
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+  line-height: 1.15;
+}
+
+.brand p {
+  margin: 1px 0 0;
+  font-size: 9px;
+  color: var(--muted);
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+}
+
+.btn-import {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: linear-gradient(135deg, #00b8e0, #0090c0);
+  color: #001018;
+  border: none;
+  padding: 8px 14px;
+  border-radius: 8px;
+  font-family: 'Rajdhani', sans-serif;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  cursor: pointer;
+  box-shadow: 0 0 12px var(--glow), inset 0 1px 0 rgba(255,255,255,0.2);
+}
+
+.btn-import:active { transform: scale(0.97); }
+
+/* ===== TOOLBAR (view.js appends buttons here) ===== */
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  background: var(--bg2);
+  border-bottom: 1px solid var(--border);
+}
+
+.toolbar button,
+button {
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 9px 12px;
+  border-radius: 8px;
+  font-family: 'Rajdhani', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s, background 0.15s;
+}
+
+.toolbar button:active,
+button:active {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  background: rgba(0,180,255,0.1);
+}
+
+/* ===== VIEWER ===== */
+#viewer {
+  height: 52vh;
+  min-height: 240px;
+  margin: 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background:
+    radial-gradient(ellipse at 50% 40%, #152033 0%, #0a0e17 72%);
+  position: relative;
+  overflow: hidden;
+  box-shadow: inset 0 0 40px rgba(0,0,0,0.35);
+}
+
+#viewer::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(rgba(0,180,255,0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0,180,255,0.03) 1px, transparent 1px);
+  background-size: 36px 36px;
+  pointer-events: none;
+  mask-image: radial-gradient(ellipse at center, black 25%, transparent 72%);
+  z-index: 0;
+}
+
+#gl {
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  position: relative;
+  z-index: 1;
+  display: block;
+}
+
+/* ===== PARTS LIST / INFO ===== */
+.panel {
+  margin: 10px;
+  padding: 14px;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.panel h3 {
+  margin: 0 0 10px;
+  font-family: 'Orbitron', sans-serif;
+  font-size: 12px;
+  letter-spacing: 1.2px;
+  color: var(--cyan);
+}
+
+#list {
+  min-height: 8px;
+}
+
+.part {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin: 0 0 8px;
+  padding: 10px 12px;
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  font-size: 13px;
+}
+
+.part span {
+  flex: 1;
+  min-width: 90px;
+  word-break: break-all;
+  font-weight: 500;
+}
+
+.part button {
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.part input[type=checkbox] {
+  accent-color: var(--cyan);
+  width: 16px;
+  height: 16px;
+}
+
+.info {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.7;
+  margin-top: 6px;
+}
+
+#info {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+/* ===== FULLSCREEN ===== */
+body.fs-mode header,
+body.fs-mode .toolbar,
+body.fs-mode .panel,
+body.fs-mode #list,
+body.fs-mode #info {
+  display: none !important;
+}
+
+body.fs-mode #viewer {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  z-index: 9999;
+  background: radial-gradient(ellipse at 50% 40%, #152033 0%, #0a0e17 75%);
+}
+
+body.fs-mode #gl {
+  width: 100%;
+  height: 100%;
+}
+
+#fsExitBtn {
+  display: none;
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  z-index: 10000;
+  background: rgba(15, 22, 36, 0.92) !important;
+  border: 1px solid var(--cyan) !important;
+  color: var(--cyan) !important;
+  padding: 10px 14px !important;
+  border-radius: 8px !important;
+  font-family: 'Rajdhani', sans-serif !important;
+  font-size: 13px !important;
+  font-weight: 700 !important;
+  box-shadow: 0 0 14px var(--glow);
+  cursor: pointer;
+}
+
+body.fs-mode #fsExitBtn {
+  display: block !important;
+}
+
+/* Inputs inside dynamic panels */
+.panel label {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 6px 0;
+}
+
+.panel input[type=range] {
+  width: 100%;
+  accent-color: var(--cyan);
+}
+
+.panel select {
+  width: 100%;
+  background: var(--bg3);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  font-family: 'Rajdhani', sans-serif;
+}
+
+::-webkit-scrollbar { width: 4px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+      <path d="M32 4C28 12 18 18 12 22C8 28 6 36 10 44C14 50 22 54 32 56C42 54 50 50 54 44C58 36 56 28 52 22C46 18 36 12 32 4Z" fill="url(#dg)" opacity="0.9"/>
+      <path d="M32 10C30 16 24 20 20 24C17 28 16 34 18 40C20 44 25 48 32 50C39 48 44 44 46 40C48 34 47 28 44 24C40 20 34 16 32 10Z" fill="#0a0e17"/>
+      <path d="M32 16C31 20 28 22 26 25C24 28 24 32 26 36C27 38 29 40 32 41C35 40 37 38 38 36C40 32 40 28 38 25C36 22 33 20 32 16Z" fill="url(#dg2)"/>
+      <path d="M22 28C20 30 18 34 20 38" stroke="#00d4ff" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M42 28C44 30 46 34 44 38" stroke="#00d4ff" stroke-width="1.5" stroke-linecap="round"/>
+      <defs>
+        <linearGradient id="dg" x1="12" y1="8" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+          <stop stop-color="#00e5ff"/>
+          <stop offset="1" stop-color="#0088cc"/>
+        </linearGradient>
+        <linearGradient id="dg2" x1="26" y1="18" x2="38" y2="40" gradientUnits="userSpaceOnUse">
+          <stop stop-color="#7aeeff"/>
+          <stop offset="1" stop-color="#00aacc"/>
+        </linearGradient>
+      </defs>
+    </svg>
+    <div>
+      <h2>skynif</h2>
+      <p>Oldrim • Model Workspace</p>
+    </div>
+  </div>
+  <button class="btn-import" onclick="fileInput.click()">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+      <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4M17 8l-5-5-5 5M12 3v12"/>
+    </svg>
+    IMPORT NIF
+  </button>
+</header>
+
+<div class="toolbar">
+  <button onclick="fileInput.click()">+ Add NIF</button>
+  <button onclick="parts=[];refresh()">Clear all</button>
+</div>
+
+<input id="fileInput" type="file" accept=".nif" multiple hidden onchange="addFiles(this)">
+
+<div id="viewer"><canvas id="gl"></canvas></div>
+
+<div class="panel">
+  <h3>SCENE PARTS</h3>
+  <div id="list"></div>
+  <div class="info" id="info">No file loaded</div>
+</div>
+
+<script src="nif.js"></script>
+<script src="view.js"></script>
+</body>
+</html>
