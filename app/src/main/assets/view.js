@@ -1509,7 +1509,8 @@ async function exportNIF(pt){
     c.forEach((x,k)=>d.setFloat32(p+k*4,x,true));
     d.setFloat32(p+12,out.reduce((r,v)=>Math.max(r,Math.hypot(...v.map((x,k)=>x-c[k]))),0),true);
   }
-  let bin="";for(let i=0;i<u.length;i+=32768)bin+=String.fromCharCode(...u.subarray(i,i+32768));
+  const final=patchNIF(u,pt);
+  let bin="";for(let i=0;i<final.length;i+=32768)bin+=String.fromCharCode(...final.subarray(i,i+32768));
   Android.saveFile(pt.name,btoa(bin));
 }
 function presets(){try{return JSON.parse(localStorage.getItem("presets"))||{};}catch(e){return{};}}
@@ -1884,6 +1885,7 @@ function dab(x,y,dx,dy){
       if(tool==="mask"){m.mask[i]=1;return;}
       if(tool==="unmask"){m.mask[i]=0;return;}
       if(m.mask[i])return;
+      if(tool[0]==="w"){paint(m,i,(1-(d/radius)**2)**2*amount*(tool==="w+"?0.3:-0.3));return;}
       const f=(1-(d/radius)**2)**2;
       if(tool==="move")addMove(m,i,drag.map(x=>x*f));
       else if(tool==="smooth")addMove(m,i,avg[i].map(x=>x*f*amount));
@@ -2118,3 +2120,231 @@ function renderImportPresets(){
   importPresetPanel.append(nameInput,saveBtn,selList,loadBtn,delBtn);
 }
 renderImportPresets();
+
+// ===== delete / split (masked area) and bone weights =====
+let paintBone="";
+function weightsOf(m){ // per-vertex view of the weights: {boneName: weight}
+  if(!m.W){
+    m.W=m.raw.map(()=>({}));
+    for(const b of m.bones)b.idx.forEach((i,j)=>m.W[i][b.name]=b.w[j]);
+  }
+  return m.W;
+}
+function setWeights(m,i,w){ // only bones this shape already has, four at most
+  const top=Object.entries(w).filter(([n,v])=>v>0.001&&m.bones.some(b=>b.name===n)).sort((a,b)=>b[1]-a[1]).slice(0,4);
+  const total=top.reduce((a,x)=>a+x[1],0);
+  if(total)weightsOf(m)[i]=Object.fromEntries(top.map(([n,v])=>[n,v/total]));
+}
+function syncBones(m){
+  for(const b of m.bones){b.idx=[];b.w=[];m.W.forEach((w,i)=>{if(w[b.name]){b.idx.push(i);b.w.push(w[b.name]);}});}
+  m.weighted=true;m.domBone=null;
+}
+function paint(m,i,amount){
+  if(!m.bones.some(b=>b.name===paintBone))return;
+  const w={...weightsOf(m)[i]},old=w[paintBone]||0,next=Math.min(1,Math.max(0,old+amount));
+  const rest=1-old;
+  for(const n in w)if(n!==paintBone)w[n]*=rest>0.001?(1-next)/rest:0;
+  w[paintBone]=next;setWeights(m,i,w);syncBones(m);
+}
+function copyWeights(){
+  const pt=needSel();if(!pt)return;
+  const body=refPart;
+  if(!body||body===pt)throw Error("เลือกลำตัวอ้างอิง (คนละชิ้นกับชุด) ก่อน");
+  const pts=[],src=[];
+  for(const m of body.meshes){
+    prep(m);const w=weightsOf(m),off=posOf(body);
+    pointsOf(m).forEach((p,i)=>{pts.push(p.map((x,k)=>x+off[k]));src.push(w[i]);});
+  }
+  const near=gridOf(pts,3),off=posOf(pt);let count=0;
+  for(const m of pt.meshes){
+    if(!m.bones.length)continue;
+    ready(m);
+    pointsOf(m).forEach((v,i)=>{
+      const hit=near(v.map((x,k)=>x+off[k]))[0];
+      if(hit&&!m.mask[i]){setWeights(m,i,src[hit[1]]);count++;}
+    });
+    syncBones(m);
+  }
+  commit();note("คัดลอกน้ำหนัก "+count+" จุด (เฉพาะกระดูกที่ชุดมีอยู่)");
+}
+// removed triangles are remembered, so they can be restored and exported
+function applyDead(m){
+  if(!m.tri0)m.tri0=m.tri;
+  m.tri=Array.from(m.tri0).filter((_,i)=>!(m.dead&&m.dead[(i/3)|0]));
+  m.count=m.tri.length;fill(m);
+}
+function removeTriangles(m,masked){ // masked=true removes the masked area, false keeps only it
+  ready(m);if(!m.tri0)m.tri0=m.tri;
+  m.dead=m.dead||new Uint8Array(m.tri0.length/3);
+  for(let t=0;t<m.dead.length;t++){
+    const all=[0,1,2].every(k=>m.mask[m.tri0[t*3+k]]);
+    if(all===masked)m.dead[t]=1;
+  }
+  applyDead(m);
+}
+const hasMask=pt=>pt.meshes.some(m=>m.mask&&m.mask.includes(1));
+function deleteMasked(){
+  const pt=needSel();if(!pt)return;
+  if(!hasMask(pt))throw Error("ทา mask บนส่วนที่จะลบก่อน");
+  for(const m of pt.meshes){removeTriangles(m,true);m.mask.fill(0);}
+  draw();
+}
+function restoreDeleted(){
+  if(!sel)return;
+  for(const m of sel.meshes)if(m.dead){m.dead=null;applyDead(m);}
+  draw();
+}
+async function splitMasked(){
+  const pt=needSel();if(!pt)return;
+  if(!hasMask(pt))throw Error("ทา mask บนส่วนที่จะแยกก่อน");
+  const meshes=parseNIF(await pt.src.arrayBuffer()).map(upload);
+  const piece={...pt,name:pt.name.replace(/\.nif$/i,"")+"_split.nif",meshes,off:[...pt.off],lock:false,pick:false,seam:null};
+  meshes.forEach((n,i)=>{
+    const m=pt.meshes[i];ready(m);ready(n);
+    n.edit.set(m.edit);n.tex=m.tex;n.texName=m.texName;n.dead=m.dead&&m.dead.slice();
+    if(m.weighted){n.W=m.W.map(w=>({...w}));syncBones(n);}
+    n.mask.set(m.mask);removeTriangles(n,false);n.mask.fill(0);
+    removeTriangles(m,true);m.mask.fill(0);
+  });
+  parts.push(piece);commit();refresh();renderEdit();
+}
+// apply the edits made on the _1 shape to its _0 file and save that file
+async function exportLow(pt,file){
+  const low=parseNIF(await file.arrayBuffer()).map(upload);
+  if(low.length!==pt.meshes.length||low.some((n,i)=>n.raw.length!==pt.meshes[i].raw.length))
+    throw Error("ไฟล์ _0 ไม่ตรงกับชิ้นที่เลือก (จำนวน vertex ต่างกัน)");
+  low.forEach((n,i)=>{
+    const m=pt.meshes[i];ready(n);
+    if(m.edit)n.edit.set(m.edit);
+    n.dead=m.dead&&m.dead.slice();if(n.dead)applyDead(n);
+    if(m.weighted){n.W=m.W.map(w=>({...w}));syncBones(n);}
+  });
+  await exportNIF({name:file.name,src:file,meshes:low});
+  for(const n of low)gl.deleteBuffer(n.vb);
+}
+function pickLow(){
+  const pt=sel;if(!pt)return note("แตะเลือกชิ้น _1 ที่แก้แล้วก่อน");
+  const x=document.createElement("input");x.type="file";x.accept=".nif";x.hidden=true;document.body.append(x);
+  x.onchange=()=>{const f=x.files[0];x.remove();if(f)exportLow(pt,f).catch(e=>note(e.message));};
+  x.click();
+}
+// ----- write deletions and weights back into the NIF bytes -----
+function nifBlocks(u){
+  const d=new DataView(u.buffer,u.byteOffset);let p=0;
+  const u16=()=>(p+=2,d.getUint16(p-2,true)),u32=()=>(p+=4,d.getUint32(p-4,true));
+  while(u[p++]!==10);
+  p+=9;const count=u32();p+=4;
+  for(let i=0;i<3;i++){const n=u[p];p+=1+n;}
+  const types=Array.from({length:u16()},()=>{const n=u32();return String.fromCharCode(...u.subarray(p,p+=n));});
+  const kind=Array.from({length:count},()=>types[u16()&0x7fff]);
+  const sizesAt=p,sizes=Array.from({length:count},u32);
+  const strings=u32();p+=4;for(let i=0;i<strings;i++){const n=u32();p+=n;}
+  const groups=u32();p+=groups*4;
+  return{sizesAt,blocks:sizes.map((size,i)=>{const b={type:kind[i],start:p,size};p+=size;return b;})};
+}
+function patchNIF(u,pt){
+  if(!pt.meshes.some(m=>(m.dead&&m.dead.includes(1))||m.weighted))return u;
+  const{sizesAt,blocks}=nifBlocks(u),d=new DataView(u.buffer,u.byteOffset),swaps={};
+  for(const m of pt.meshes){
+    if(!((m.dead&&m.dead.includes(1))||m.weighted))continue;
+    // the shape whose data block holds this mesh's vertices
+    let skin=-1,data=null;
+    for(const b of blocks){
+      if(!/TriShape$/.test(b.type))continue;
+      let p=b.start+4;p+=4+d.getUint32(p,true)*4+4+4+52+4;
+      const block=blocks[d.getInt32(p,true)];
+      const n=m.raw.length;
+      if(!block||block.type!=="NiTriShapeData"||d.getUint16(block.start+4,true)!==n)continue;
+      const firstAt=block.start+9; // group id, count, two flags, hasVertices
+      const near=(i,k)=>Math.abs(d.getFloat32(firstAt+i*12+k*4,true)-(m.raw[i][k]+rawDelta(m,i)[k]))<0.001;
+      if([0,n>>1,n-1].every(i=>[0,1,2].every(k=>near(i,k)))){skin=d.getInt32(p+4,true);data=block;break;}
+    }
+    if(!data)throw Error("หาโครงสร้าง mesh ในไฟล์ไม่พบ (รองรับเฉพาะ NiTriShape)");
+    const gone=new Set(),tri0=m.tri0||m.tri,key=t=>[...t].sort((a,b)=>a-b).join();
+    let p=data.start+9+m.raw.length*12;const flags=d.getUint16(p,true);p+=6;
+    if(u[p++])p+=m.raw.length*12*(flags&0x1000?3:1);
+    p+=16;if(u[p++])p+=m.raw.length*16;
+    p+=(flags&1)*m.raw.length*8+6+2+4+1;
+    for(let t=0;t<tri0.length/3;t++)if(m.dead&&m.dead[t]){
+      gone.add(key([tri0[t*3],tri0[t*3+1],tri0[t*3+2]]));
+      const a=d.getUint16(p+t*6,true); // a zero-area triangle is never drawn
+      d.setUint16(p+t*6+2,a,true);d.setUint16(p+t*6+4,a,true);
+    }
+    if(skin<0)continue;
+    const si=blocks[skin].start,sd=blocks[d.getInt32(si,true)],part=blocks[d.getInt32(si+4,true)];
+    const nb=d.getUint32(si+12,true);
+    if(nb!==m.bones.length)throw Error("ข้อมูลกระดูกไม่ตรงกับไฟล์");
+    if(part){
+      let q=part.start;const n32=d.getUint32(q,true);q+=4;
+      const r16=()=>(q+=2,d.getUint16(q-2,true)),r8=()=>u[q++];
+      for(let c=0;c<n32;c++){
+        const nv=r16(),nt=r16(),bones=r16(),strips=r16(),per=r16();
+        const palette=Array.from({length:bones},r16);
+        const map=r8()?Array.from({length:nv},r16):Array.from({length:nv},(_,i)=>i);
+        let wAt=-1;if(r8()){wAt=q;q+=nv*per*4;}
+        const lengths=Array.from({length:strips},r16);
+        if(r8()){
+          if(strips){if(gone.size)throw Error("ไฟล์แบบ strips ยังลบไม่ได้");q+=lengths.reduce((a,b)=>a+b,0)*2;}
+          else for(let t=0;t<nt;t++){
+            const l=[r16(),r16(),r16()];
+            if(gone.has(key(l.map(i=>map[i])))){d.setUint16(q-4,l[0],true);d.setUint16(q-2,l[0],true);}
+          }
+        }
+        let iAt=-1;if(r8()){iAt=q;q+=nv*per;}
+        q+=2; // LOD level, global VB
+        if(m.weighted&&wAt>=0&&iAt>=0)map.forEach((v,i)=>{
+          const list=Object.entries(m.W[v]).map(([name,w])=>[palette.indexOf(m.bones.findIndex(b=>b.name===name)),w])
+            .filter(x=>x[0]>=0).sort((a,b)=>b[1]-a[1]).slice(0,per);
+          const total=list.reduce((a,x)=>a+x[1],0);
+          if(!total)return;
+          for(let k=0;k<per;k++){
+            d.setFloat32(wAt+(i*per+k)*4,list[k]?list[k][1]/total:0,true);
+            u[iAt+i*per+k]=list[k]?list[k][0]:0;
+          }
+        });
+      }
+    }
+    if(m.weighted){ // NiSkinData changes length, so it is rebuilt
+      let q=sd.start+52+4;
+      if(!u[q++])throw Error("ไฟล์นี้ไม่มีน้ำหนักใน NiSkinData");
+      const out=[u.slice(sd.start,q)];
+      for(const b of m.bones){
+        const old=d.getUint16(q+68,true),head=new Uint8Array(70+b.idx.length*6),h=new DataView(head.buffer);
+        head.set(u.subarray(q,q+68));h.setUint16(68,b.idx.length,true);
+        b.idx.forEach((v,j)=>{h.setUint16(70+j*6,v,true);h.setFloat32(72+j*6,b.w[j],true);});
+        out.push(head);q+=70+old*6;
+      }
+      swaps[blocks.indexOf(sd)]=out;
+    }
+  }
+  if(!Object.keys(swaps).length)return u;
+  const chunks=[];let last=0;
+  blocks.forEach((b,i)=>{
+    if(!swaps[i])return;
+    d.setUint32(sizesAt+i*4,swaps[i].reduce((a,x)=>a+x.length,0),true);
+    chunks.push([b.start,b.size,swaps[i]]);
+  });
+  const pieces=[];
+  for(const[start,size,list]of chunks){pieces.push(u.subarray(last,start),...list);last=start+size;}
+  pieces.push(u.subarray(last));
+  const result=new Uint8Array(pieces.reduce((a,x)=>a+x.length,0));let w=0;
+  for(const x of pieces){result.set(x,w);w+=x.length;}
+  return result;
+}
+// ----- panel -----
+const rigPanel=document.createElement("div");rigPanel.className="panel";editPanel.after(rigPanel);
+function renderRig(){
+  rigPanel.innerHTML="<h3>ลบ / แยก / น้ำหนักกระดูก</h3>";
+  const run=fn=>()=>{Promise.resolve().then(fn).catch(e=>note(e.message));};
+  const names=[...new Set((sel?sel.meshes:[]).flatMap(m=>m.bones.map(b=>b.name)))].sort();
+  if(!names.includes(paintBone))paintBone=names[0]||"";
+  const bone=choice(names.map(n=>[n,n]),v=>paintBone=v);bone.value=paintBone;
+  const mode=v=>()=>{tool=v;renderEdit();note(v==="off"?"ปิดแปรงแล้ว":"แปรงน้ำหนัก: "+paintBone);};
+  rigPanel.append(button("ลบส่วนที่ mask",run(deleteMasked)),button("คืนส่วนที่ลบ",run(restoreDeleted)),
+    button("แยกส่วนที่ mask",run(splitMasked)),button("คัดลอกน้ำหนักจากลำตัว",run(copyWeights)),
+    bone,button("ระบายเพิ่ม",mode("w+")),button("ระบายลด",mode("w-")),button("ปิดแปรง",mode("off")),
+    button("รีเฟรชรายชื่อกระดูก",renderRig),
+    button("ส่งออก _0 ให้ตรงกับชิ้นนี้",pickLow),
+    button("ส่งออก .nif (ชิ้นที่เลือก)",run(()=>{if(!sel)return;sel.meshes.forEach(ready);return exportNIF(sel);})));
+}
+renderRig();
