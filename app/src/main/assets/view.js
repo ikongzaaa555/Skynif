@@ -1713,7 +1713,7 @@ function tick(now){
   if(!anim.playing)return;
   const a=anim.clips[anim.name].anim,last=a.frames-1;
   const fps=a.duration>0?last/a.duration:30;
-  anim.frame=(anim.frame+Math.min(0.1,(now-anim.last)/1000)*fps*anim.speed)%Math.max(last,1);
+  anim.frame=(anim.frame+Math.max(0,Math.min(0.1,(now-anim.last)/1000))*fps*anim.speed)%Math.max(last,1);
   anim.last=now;frameBar.value=anim.frame;showFrame();
   requestAnimationFrame(tick);
 }
@@ -1958,13 +1958,6 @@ draw=function(){
         if(q.y<minY)minY=q.y;if(q.y>maxY)maxY=q.y;
         g.fillRect(q.x-1.5,q.y-1.5,3,3);
       }
-    }
-    if(minX<=maxX&&minY<=maxY){
-      g.strokeStyle="rgba(34,211,238,0.9)";
-      g.lineWidth=2;
-      g.setLineDash([6,4]);
-      g.strokeRect(minX-4,minY-4,(maxX-minX)+8,(maxY-minY)+8);
-      g.setLineDash([]);
     }
   }
   g.fillStyle="#f43f5e";
@@ -2348,3 +2341,256 @@ function renderRig(){
     button("ส่งออก .nif (ชิ้นที่เลือก)",run(()=>{if(!sel)return;sel.meshes.forEach(ready);return exportNIF(sel);})));
 }
 renderRig();
+
+// ===== game archive browser (Skyrim LE .bsa) =====
+const archive=new Map(); // lower-case path -> entry; archives opened later win
+async function openBSA(file){
+  const read=async(at,len)=>new Uint8Array(await file.slice(at,at+len).arrayBuffer());
+  const head=new DataView((await read(0,36)).buffer),U=i=>head.getUint32(i,true);
+  if(U(0)!==0x00415342||U(4)!==104)throw Error("รองรับเฉพาะ .bsa ของ Oldrim (ของ SE ยังไม่ได้)");
+  const flags=U(12),folders=U(16),files=U(20);
+  if((flags&3)!==3)throw Error("BSA นี้ไม่มีรายชื่อไฟล์");
+  const size=folders*16+U(24)+folders+files*16+U(28),u=await read(36,size),d=new DataView(u.buffer),text=new TextDecoder("windows-1252");
+  const counts=Array.from({length:folders},(_,i)=>d.getUint32(i*16+8,true)),list=[];
+  let p=folders*16;
+  for(const count of counts){
+    const len=u[p],dir=text.decode(u.subarray(p+1,p+len));p+=len+1;
+    for(let i=0;i<count;i++,p+=16)list.push({dir,size:d.getUint32(p+8,true),at:d.getUint32(p+12,true)});
+  }
+  for(const f of list){
+    let e=p;while(u[e])e++;
+    f.name=text.decode(u.subarray(p,e));p=e+1;
+    f.file=file;f.packed=!!(flags&4)!==!!(f.size&0x40000000);f.size&=0x3fffffff;f.embedded=!!(flags&0x100);
+    archive.set((f.dir+"\\"+f.name).toLowerCase(),f);
+  }
+  return list.length;
+}
+async function extract(f){
+  let data=new Uint8Array(await f.file.slice(f.at,f.at+f.size).arrayBuffer());
+  if(f.embedded)data=data.subarray(1+data[0]);
+  if(!f.packed)return data.slice().buffer;
+  if(!window.DecompressionStream)throw Error("Android System WebView เก่าเกินไป กรุณาอัปเดต");
+  return new Response(new Blob([data.subarray(4)]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer();
+}
+const asFile=f=>({name:f.name,arrayBuffer:()=>extract(f)});
+async function archiveTextures(){
+  for(const pt of parts)for(const m of pt.meshes){
+    if(m.tex||!m.path)continue;
+    let key=m.path.replace(/\//g,"\\").toLowerCase();
+    const at=key.indexOf("textures\\");
+    key=at>=0?key.slice(at):"textures\\"+key;
+    const f=archive.get(key);if(!f)continue;
+    try{m.tex=await loadTexture(asFile(f));}catch(e){note(f.name+": "+e.message);}
+  }
+  draw();
+}
+const gamePanel=document.createElement("div");gamePanel.className="panel";
+const gameSearch=document.createElement("input"),gameKind=document.createElement("select"),gameList=document.createElement("div"),gameCount=document.createElement("p");
+gameSearch.type="search";gameSearch.placeholder="ค้นหา เช่น femalebody, iron, mt_walk";gameSearch.style.width="100%";
+for(const[v,t]of[[".nif","โมเดล (.nif)"],[".hkx","อนิเมชัน (.hkx)"]])gameKind.add(new Option(t,v));
+gameKind.value=".nif";
+async function openEntry(path){
+  const f=archive.get(path);note("กำลังเปิด "+f.name);
+  if(path.endsWith(".nif")){
+    await addFiles({files:[asFile(f)]});await archiveTextures();return;
+  }
+  if(!anim.skel){ // the matching skeleton normally sits next to the animations folder
+    const root=path.split("\\animations\\")[0];
+    const key=[...archive.keys()].find(k=>k.startsWith(root+"\\")&&/character assets[^\\]*\\skeleton[^\\]*\.hkx$/.test(k)&&(!root.endsWith("character")||k.includes("female")));
+    if(key)await addHKX(asFile(archive.get(key)));
+  }
+  await addHKX(asFile(f));
+  clipSel.value=f.name;chooseClip();
+  note(anim.skel?"โหลดท่าแล้ว ไปแท็บอนิเมชันแล้วกด ▶ เล่น":"เปิด BSA ที่มี skeleton.hkx ด้วย หรือโหลดเองในแท็บอนิเมชัน");
+}
+function searchArchive(){
+  const words=gameSearch.value.toLowerCase().split(/\s+/).filter(x=>x),found=[];let total=0;
+  for(const k of archive.keys())if(k.endsWith(gameKind.value)&&words.every(w=>k.includes(w))&&++total<=60)found.push(k);
+  gameList.textContent="";
+  for(const k of found){
+    const b=document.createElement("button");b.textContent=k.replace(/^meshes\\/,"");
+    b.style.cssText="display:block;width:100%;text-align:left;word-break:break-all";
+    b.onclick=()=>openEntry(k).catch(e=>note(e.message));
+    gameList.append(b);
+  }
+  gameCount.textContent=archive.size?"พบ "+total+" ไฟล์"+(total>60?" (แสดง 60 พิมพ์ค้นหาเพิ่ม)":""):"ยังไม่ได้เปิด .bsa";
+}
+gameSearch.oninput=searchArchive;gameKind.onchange=searchArchive;
+gamePanel.append(button("เปิดไฟล์เกม .bsa",()=>{
+  const x=document.createElement("input");x.type="file";x.multiple=true;x.accept=".bsa";x.hidden=true;document.body.append(x);
+  x.onchange=async()=>{
+    const errors=[];gameCount.textContent="กำลังอ่านรายชื่อไฟล์…";
+    for(const f of [...x.files]){try{await openBSA(f);}catch(e){errors.push(f.name+": "+e.message);}}
+    x.remove();searchArchive();await archiveTextures();
+    if(errors.length)gameCount.textContent=errors.join(" | ");
+  };
+  x.click();
+}),gameKind,gameSearch,gameCount,gameList);
+searchArchive();
+
+// ===== responsive layout: portrait = phone, landscape = wide =====
+(()=>{
+  const h=(tag,attrs={},...kids)=>{const e=Object.assign(document.createElement(tag),attrs);e.append(...kids);return e;};
+  const div=(id,...kids)=>h("div",{id},...kids);
+  const ICON={select:"M6 3l13 9-6 1-3 6z",move:"M12 2v20M2 12h20M12 2l-3 3m3-3 3 3M12 22l-3-3m3 3 3-3M2 12l3-3m-3 3 3 3M22 12l-3-3m3 3-3 3",
+    rotate:"M19 12a7 7 0 1 1-3-5.7M16 2v5h-5",scale:"M4 10V4h6M20 14v6h-6M4 4l6 6M20 20l-6-6",viewer:"M12 3l8 4v10l-8 4-8-4V7zM4 7l8 4 8-4M12 11v10",
+    parts:"M12 3l9 5-9 5-9-5zM3 13l9 5 9-5",info:"M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM12 11v6M12 7v1",menu:"M4 6h16M4 12h16M4 18h16",undo:"M9 14L4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"};
+  const btn=(icon,text,fn)=>{const b=h("button",{onclick:fn});b.innerHTML=`<svg viewBox="0 0 24 24"><path d="${ICON[icon]}"/></svg><span>${text}</span>`;return b;};
+  document.head.append(h("style",{textContent:`
+  html,body{margin:0;height:100%;overflow:hidden;background:#050b17;color:#eaf3ff;font-family:sans-serif}
+  #ui{position:fixed;inset:0;display:grid;gap:6px;padding:6px;box-sizing:border-box;background:linear-gradient(#0c1a33,#050b17);
+    grid-template:"top" auto "view" 1fr "tools" auto "side" 30% "nav" auto/minmax(0,1fr)}
+  #ui-top{grid-area:top;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+  #ui-brand{flex:0 0 auto}
+  #ui-brand small{display:block;text-align:center;font:italic 12px serif;color:#cfe0ff}
+  #ui svg[aria-hidden]{width:40px;height:46px;flex:none;filter:drop-shadow(0 0 6px #2f8cff)}
+  #ui-brand{display:flex;align-items:center;gap:8px;padding:2px 22px 2px 8px;background:linear-gradient(90deg,#15386d,#0b1a33 75%,transparent);
+    border-bottom:2px solid #2f8cff;clip-path:polygon(10px 0,100% 0,calc(100% - 18px) 100%,10px 100%,0 50%)}
+  #ui-brand b{display:block;font:italic 900 22px serif;white-space:nowrap;background:linear-gradient(#fff 30%,#8fa4c4 55%,#eef5ff);
+    -webkit-background-clip:text;background-clip:text;color:transparent;filter:drop-shadow(0 2px 0 #000)}
+  #ui-status{flex:1;min-width:90px;padding:9px 12px;border:1px solid #27456f;border-radius:12px;font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  #ui-view{grid-area:view;position:relative;min-height:0;border:1px solid #1f3d6b;border-radius:14px;overflow:hidden;background:linear-gradient(#10254a 0,#0a1730 62%,#061022)}
+  #ui-floor{position:absolute;left:-50%;right:-50%;bottom:0;height:45%;transform:perspective(220px) rotateX(55deg);transform-origin:bottom;opacity:.45;
+    background:repeating-linear-gradient(90deg,#2f8cff 0 1px,transparent 1px 40px),repeating-linear-gradient(#2f8cff 0 1px,transparent 1px 30px)}
+  #ui-view>#viewer{position:absolute!important;inset:0!important;width:auto!important;height:auto!important;margin:0!important;border:0!important;background:transparent!important}
+  #ui svg#ui-axis{position:absolute;left:4px;top:4px;width:92px;height:92px;z-index:22;cursor:pointer;touch-action:manipulation}
+  #ui-rail{position:absolute;right:6px;top:6px;z-index:20;display:flex;flex-direction:column;gap:4px}
+  #ui-light{position:absolute;right:76px;top:6px;width:210px;max-height:92%;overflow:auto;z-index:21}
+  #ui-xform{position:absolute;left:6px;right:80px;top:100px;z-index:20}
+  #ui-tools{grid-area:tools;display:flex;gap:4px}
+  #ui-side{grid-area:side;min-height:0;overflow:auto;border:1px solid #1f3d6b;border-radius:14px;background:#0a1529;padding:8px}
+  #ui-nav{grid-area:nav;display:flex;gap:4px}
+  #ui button,#ui select,#ui input[type=text],#ui input[type=search]{min-height:38px;margin:2px;padding:0 10px;border:1px solid #27456f;border-radius:11px;background:#0e1d38;color:#eaf3ff;font-size:12px}
+  #ui button.on,#ui button.go{border-color:#3fa0ff;background:#10336b;box-shadow:0 0 12px #1f7bff99}
+  #ui svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+  #ui-tools button,#ui-nav button{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-height:48px;font-weight:700;font-size:11px}
+  #ui .panel{margin:0 0 8px;padding:8px;border:1px solid #1f3d6b;border-radius:12px;background:#0d1a31}
+  #ui .panel h3{margin:0 0 6px;font-size:14px}
+  #ui input[type=range]{width:100%;height:28px;accent-color:#3fa0ff}
+  #ui .part{flex-wrap:wrap}
+  #p-scene .panel h3{display:none}
+  #ui-head{display:flex;align-items:center;gap:6px;font-weight:700;font-size:13px}
+  #ui-head input{flex:1;min-width:0}
+  #ui-empty{text-align:center;padding:14px;font-size:13px;opacity:.75}
+  @media (orientation:landscape){
+    #ui{grid-template:"top top top" auto "tools view side" 1fr "nav nav nav" auto/70px minmax(0,1fr) minmax(220px,28%)}
+    #ui-top{flex-wrap:nowrap}#ui-status{max-width:30%}#ui-top button{min-height:32px}
+    #ui-tools{flex-direction:column;overflow:auto}#ui-tools button{flex:none;min-height:44px}
+    #ui-nav button{flex-direction:row;min-height:36px;gap:8px}
+    #ui .part>span{flex:1 0 75%}#ui .part button{min-height:30px;padding:0 8px}
+  }
+  body.fs-mode #ui{grid-template:"view" 1fr/1fr;padding:0}
+  body.fs-mode :is(#ui-top,#ui-tools,#ui-side,#ui-nav,#ui-rail,#ui-light,#ui-xform,#ui-axis){display:none!important}`}));
+
+  const viewer=cv.parentElement;viewer.id="viewer";
+  const partsPanel=el("list").closest(".panel")||el("list").parentElement;
+  const others=[...document.querySelectorAll(".panel")].filter(p=>![partsPanel,lightPanel,morphPanel,animPanel,editPanel,rigPanel,importPresetPanel,gamePanel].includes(p));
+  const status=div("ui-status","No model loaded");
+  const brand=div("ui-brand"),words=h("div",{},h("b",{textContent:"NIF STUDIO"}),h("small",{textContent:"Skyrim Modding Tool"}));
+  brand.innerHTML='<svg viewBox="0 0 48 56" aria-hidden="true"><defs><linearGradient id="silver" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff"/><stop offset=".5" stop-color="#8fa4c4"/><stop offset="1" stop-color="#e8f1ff"/></linearGradient></defs><path d="M24 1L45 13V34L24 55 3 34V13z" style="fill:#0e1d38;stroke:url(#silver);stroke-width:3"/><path d="M24 12l12 7v15l-12 8-12-8V19zM12 19l12 7 12-7M24 26v16" style="fill:none;stroke:url(#silver);stroke-width:2.5"/></svg>';
+  brand.append(words);
+  const top=div("ui-top",brand,status),rail=div("ui-rail"),light=div("ui-light",lightPanel),xform=div("ui-xform");
+  const axis=document.createElementNS("http://www.w3.org/2000/svg","svg");axis.id="ui-axis";axis.setAttribute("viewBox","-40 -40 80 80");
+  // tap an axis to look along it; tap it again for the opposite side
+  const VIEWS={X:[Math.PI/2,0],Y:[0,0],Z:[0,-1.5]};
+  axis.addEventListener("click",e=>{
+    const hit=e.target.closest("[data-axis]");if(!hit)return;
+    const k=hit.dataset.axis;let[y,p]=VIEWS[k];
+    if(Math.abs(yaw-y)<0.01&&Math.abs(pitch-p)<0.01){if(k==="Z")p=-p;else y+=Math.PI;}
+    yaw=y;pitch=p;draw();
+  });
+  const stage=div("ui-view",div("ui-floor"),viewer,axis,rail,xform,light);
+  const tools=div("ui-tools"),side=div("ui-side"),nav=div("ui-nav");
+  light.hidden=xform.hidden=true;
+
+  // ----- menu pages hold every other function -----
+  const pages={file:["ไฟล์",div("p-file")],game:["ไฟล์เกม",div("p-game")],pose:["ท่าทาง",div("p-pose")],body:["ทรงตัว",div("p-body")],edit:["แก้ชุด",div("p-edit")],anim:["อนิเมชัน",div("p-anim")]};
+  for(const b of [...bar.children]){
+    const t=b.textContent.trim();
+    if(t.includes("Add NIF")){b.textContent="⇪ IMPORT NIF";b.className="go";top.append(b);}
+    else if(t.includes("เต็มจอ")){b.textContent="⤢";rail.append(b);}
+    else if(t==="หน้า"||t==="ข้าง")b.remove();
+    else if(t==="จัดกลาง")rail.append(b);
+    else if(/Skeleton|จุดควบคุม|IK|Pose|ท่า|เท้า/i.test(t))pages.pose[1].append(b);
+    else pages.file[1].append(b);
+  }
+  rail.append(h("button",{textContent:"แสง",onclick:()=>light.hidden=!light.hidden}));
+  pages.file[1].append(importPresetPanel);pages.pose[1].append(...others);
+  pages.game[1].append(gamePanel);pages.body[1].append(morphPanel);pages.edit[1].append(editPanel,rigPanel);pages.anim[1].append(animPanel);
+
+  // ----- scene parts with search -----
+  const count=h("span",{textContent:"0"}),search=h("input",{type:"search",placeholder:"Search parts..."});
+  const head=div("ui-head","SCENE PARTS ",count,search),empty=div("ui-empty","Your model parts will appear here — Import a .NIF file to get started");
+  const scene=div("p-scene",head,empty,partsPanel);
+  const info=div("p-info");info.className="panel";
+  const menuBar=div("p-menubar"),menu=div("p-menu",menuBar);
+  let page="file";
+  function showPage(k){
+    page=k;
+    for(const n in pages){pages[n][1].hidden=n!==k;pages[n][2].className=n===k?"on":"";}
+  }
+  for(const k in pages){pages[k][2]=h("button",{textContent:pages[k][0],onclick:()=>showPage(k)});menuBar.append(pages[k][2]);menu.append(pages[k][1]);}
+  side.append(scene,info,menu);
+  function fillInfo(){
+    const rows=parts.map(p=>p.name+" — "+p.meshes.reduce((a,m)=>a+m.raw.length,0).toLocaleString()+" vertices, "+p.meshes.reduce((a,m)=>a+m.count/3,0).toLocaleString()+" triangles");
+    info.replaceChildren(h("h3",{textContent:"INFO"}),...(rows.length?rows:["No model loaded"]).map(t=>h("p",{textContent:t})));
+  }
+
+  // ----- bottom navigation -----
+  let tab="viewer";
+  const tabs={};
+  function show(k){
+    tab=k;const wide=innerWidth>innerHeight;
+    scene.hidden=!(k==="viewer"||k==="parts");info.hidden=k!=="info";menu.hidden=k!=="menu";
+    // parts and menu pages get more room in portrait
+    root.style.gridTemplateRows=!wide&&(k==="parts"||k==="menu")?"auto 1fr auto 48% auto":"";
+    for(const n in tabs)tabs[n].className=n===k?"on":"";
+    if(k==="info")fillInfo();
+    requestAnimationFrame(()=>draw());
+  }
+  for(const[k,t]of[["viewer","VIEWER"],["parts","PARTS"],["info","INFO"],["menu","MENU"]]){tabs[k]=btn(k,t,()=>show(k));nav.append(tabs[k]);}
+  nav.append(btn("undo","UNDO",()=>{const u=undoStack.pop();if(!u)return note("ไม่มีอะไรให้ย้อน");for(const[m,e,k]of u){m.edit=e;m.mask=k;}commit();}));
+
+  // ----- tools -----
+  const toolBtns={};
+  function pickTool(k){
+    for(const n in toolBtns)toolBtns[n].className=n===k?"on":"";
+    xform.hidden=!(k==="rotate"||k==="scale");
+    if(k==="select"||k==="move"){mode=k==="move"?1:0;tool="off";renderEdit();refresh();return;}
+    mode=0;xform.replaceChildren(...(k==="rotate"
+      ?["X","Y","Z"].flatMap((a,i)=>[h("button",{textContent:a+" −5°",onclick:()=>transform([0,0,0],1,i,-5)}),h("button",{textContent:a+" +5°",onclick:()=>transform([0,0,0],1,i,5)})])
+      :[h("button",{textContent:"ย่อ",onclick:()=>transform([0,0,0],0.98,0,0)}),h("button",{textContent:"ขยาย",onclick:()=>transform([0,0,0],1.02,0,0)})]));
+  }
+  for(const[k,t]of[["select","SELECT"],["move","MOVE"],["rotate","ROTATE"],["scale","SCALE"]]){toolBtns[k]=btn(k,t,()=>pickTool(k));tools.append(toolBtns[k]);}
+  toolBtns.select.className="on";
+
+  for(const e of [...document.body.children])
+    if(e===bar||e.querySelector?.("h1")||e.tagName==="H1")e.style.display="none";
+  const root=div("ui",top,stage,tools,side,nav);document.body.append(root);
+
+  function filter(){
+    let visible=true;
+    for(const row of el("list").children){
+      if(row.querySelector("input[type=checkbox]"))visible=row.textContent.toLowerCase().includes(search.value.toLowerCase());
+      row.style.display=visible?"":"none";
+    }
+    count.textContent=parts.length;empty.hidden=parts.length>0;partsPanel.hidden=!parts.length;
+    status.textContent=parts.length?(sel?sel.name:parts.length+" parts"):"No model loaded";
+  }
+  search.oninput=filter;
+  new MutationObserver(filter).observe(el("list"),{childList:true});
+
+  // axis gizmo follows the camera (same rotation as the renderer)
+  const baseDrawUi=draw;
+  draw=function(){
+    baseDrawUi();
+    const a=Math.cos(yaw),b=Math.sin(yaw),c=Math.cos(pitch),g=Math.sin(pitch);
+    // nearer axes are drawn last so they stay tappable on top
+    axis.innerHTML=[["X","#ff4d5e",-a,g*b,c*b],["Y","#43e06b",b,g*a,c*a],["Z","#3fc0ff",0,c,-g]]
+      .sort((p,q)=>p[4]-q[4]).map(([n,col,x,y])=>
+      `<g data-axis="${n}"><line x1="0" y1="0" x2="${x*24}" y2="${-y*24}" style="stroke:${col};stroke-width:2.5"/><circle cx="${x*28}" cy="${-y*28}" r="10" style="fill:#0a1529;stroke:${col}"/><text x="${x*28}" y="${-y*28+4}" text-anchor="middle" style="fill:${col};stroke:none;font:bold 11px sans-serif">${n}</text></g>`).join("");
+  };
+  addEventListener("resize",()=>show(tab));
+  if(window.ResizeObserver)new ResizeObserver(()=>draw()).observe(stage);
+  filter();showPage(page);show(tab);
+})();
